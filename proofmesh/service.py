@@ -3604,7 +3604,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def enqueue_verification_job(self, operation, node_id, agent_id, proof_body, helpers="",
                                  tokens_used=None, input_tokens=None, output_tokens=None, *,
-                                 lease_epoch=None, submission_id=None, _retry_transport=False):
+                                 lease_epoch=None, submission_id=None, _resume_failed=False):
         role, member, _ = _identity.get()
         if role not in ("planner", "prover", "admin"):
             raise PermissionError("participant role required")
@@ -3630,20 +3630,32 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
                 AND node_id=:node_id AND lease_epoch=:lease_epoch AND submission_id=:submission_id""",
                 vars(submission)).fetchone()
+            if not explicit and _resume_failed:
+                # Legacy callers can resume a parked remote check by resending
+                # the same proof on the same lease, even without a submission ID.
+                existing = conn.execute("""SELECT * FROM public_verification_jobs
+                    WHERE operation=:operation AND member_id=:member_id AND agent_id=:agent_id
+                      AND node_id=:node_id AND lease_epoch=:lease_epoch AND request_digest=:request_digest
+                      AND authenticated_member IS :member AND instance_session IS :session
+                      AND explicit_submission=0 AND status='FAILED'
+                      AND json_extract(result_json,'$.verification_pending')=1
+                    ORDER BY rowid DESC LIMIT 1""",
+                    {**vars(submission), "member": member, "session": session}).fetchone()
+                if existing:
+                    submission = Submission(**{key: existing[key] for key in Submission.__dataclass_fields__})
             if existing:
                 self._authorize_verification_job(existing)
                 if existing["request_digest"] != submission.request_digest:
                     raise ValueError("SUBMISSION_CONFLICT: submission_id already used with different arguments")
                 row = existing
-                # Preserve the synchronous client's explicit transport retry. The public
-                # identity stays stable and concurrent retries still share one execution.
-                if (_retry_transport and row["status"] == "FAILED" and not row["exception_type"]
-                        and json.loads(row["result_json"]).get("execution_class") == "TRANSPORT"):
-                    self._owned(conn, node_id, agent_id, lease_epoch)
-                    submission.start(conn)
-                    row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
-                        request_json=?,result_json=NULL WHERE job_id=? RETURNING *""",
-                        (json.dumps(payload), row["job_id"])).fetchone()
+                if _resume_failed and row["status"] == "FAILED" and not row["exception_type"]:
+                    result = json.loads(row["result_json"])
+                    if result.get("verification_pending") or result.get("execution_class") == "TRANSPORT":
+                        self._owned(conn, node_id, agent_id, lease_epoch)
+                        submission.start(conn)
+                        row = conn.execute("""UPDATE public_verification_jobs SET status='QUEUED',
+                            request_json=?,result_json=NULL WHERE job_id=? RETURNING *""",
+                            (json.dumps(payload), row["job_id"])).fetchone()
             else:
                 prior = self._replay_submission(conn, submission)
                 node = self._node(conn, node_id) if prior is not None else self._owned(conn, node_id, agent_id, lease_epoch)
@@ -3813,7 +3825,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds < math.inf:
             raise ValueError("wait_seconds must be a finite non-negative number")
         deadline = time.monotonic() + min(wait_seconds, 30)
-        job = self.enqueue_verification_job(operation, **args, _retry_transport=wait_seconds > 0)
+        job = self.enqueue_verification_job(operation, **args, _resume_failed=wait_seconds > 0)
         if not wait_seconds:
             return job
         while True:

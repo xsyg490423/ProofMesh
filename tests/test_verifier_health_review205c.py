@@ -244,7 +244,7 @@ def test_exhausted_corrupt_dependency_stays_pending_without_compiler_evidence(db
     publisher.create_task("Conjectures.Demo.EvenSumBound", "True", imports=["Fixture"], task_id="diag", root_node_id="root")
     publisher.claim_node("root", "solver-one", model_id="gpt-6.2-sol")
     keys, tokens = roster(alice="verifier")
-    with team_server(service, tokens) as url, ThreadPoolExecutor() as workers:
+    with team_server(service, tokens) as url:
         child_env = {**os.environ, "PYTHONPATH": str(legacy_worker_code)}
         child_args = (url, keys["alice"], str(project), str(bin_dir))
         # The published worker heartbeats and lets the service observe the real lease.
@@ -257,9 +257,17 @@ for _ in range(3):
                 assert pool._cond.wait_for(lambda: any(
                     w["worker_id"] == "legacy" for w in pool.pool_status()["workers"]), timeout=8)
             artifact.write_bytes(b"")
-            future = workers.submit(service.submit_proof, "root", "solver-one", "by trivial")
+            accepted = service.submit_proof("root", "solver-one", "by trivial", wait_seconds=0)
+            assert accepted["pending"]
             assert child.wait(timeout=24) == 0
-            final = future.result(timeout=4)
+        deadline = time.monotonic() + pool.l1_timeout + 2
+        job = service.get_verification_job(accepted["job_id"])
+        while job["pending"]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+            job = service.get_verification_job(accepted["job_id"])
+        final = job["result"]
+        assert final["error_code"] == "WORKER_ENV_FAULT"
     artifact.write_bytes(good_bytes)
     repaired = worker_for("http://127.0.0.1:1", "fixture", lean_project).verifier
     assert repaired.verify("import Fixture\n" + SOURCE, SIGNATURE, allowed_imports={"Fixture"}).ok
