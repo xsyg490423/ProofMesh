@@ -43,9 +43,9 @@ def heartbeat(pool, modules):
                           "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id})
 
 
-def verify(pool, member, draft=False):
+def verify(pool, member, draft=False, source=SOURCE):
     with verification_requester(member):
-        return pool.verify(SOURCE, SIG, allow_sorry=draft, target_module=TARGET, allowed_imports={"Lib.Example"})
+        return pool.verify(source, SIG, allow_sorry=draft, target_module=TARGET, allowed_imports={"Lib.Example"})
 
 
 def take_build(pool):
@@ -103,7 +103,7 @@ def test_build_resumes_original_checks_and_reconnects_at_quota(build_pool, monke
                 pool.complete_job(job["job_id"], "builder", job["lease_epoch"], lean_result(), trusted=True, member_id="owner")
             assert all(f.result(timeout=2).ok for f in (first, again, draft))
             heartbeat(pool, [])
-            executor.submit(verify, pool, "alice")
+            executor.submit(verify, pool, "alice", source=SOURCE.replace("by trivial", "by trivial "))
             assert take_build(pool)["lease_epoch"] > build["lease_epoch"]
         finally:
             pool.close()

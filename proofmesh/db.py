@@ -342,6 +342,18 @@ CREATE TABLE IF NOT EXISTS verifier_admissions (
     tier TEXT NOT NULL CHECK(tier IN ('shared','advanced')), baseline_id TEXT NOT NULL, image TEXT NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS verification_result_cache (
+    baseline_id TEXT NOT NULL, canonical_lean_options TEXT NOT NULL, source_sha256 TEXT NOT NULL,
+    result_json TEXT NOT NULL, created_at REAL NOT NULL, last_access_at REAL NOT NULL,
+    PRIMARY KEY(baseline_id,canonical_lean_options,source_sha256)
+);
+CREATE INDEX IF NOT EXISTS verification_result_cache_lru ON verification_result_cache(last_access_at);
+CREATE TABLE IF NOT EXISTS verifier_consistency (
+    worker_id TEXT PRIMARY KEY, member_id TEXT NOT NULL,
+    total_sampled INTEGER NOT NULL DEFAULT 0, confirmed_divergences INTEGER NOT NULL DEFAULT 0,
+    env_faults TEXT NOT NULL DEFAULT '[]', attempts TEXT NOT NULL DEFAULT '[]', tripped_at REAL, cooldown_until REAL, probe_pending INTEGER NOT NULL DEFAULT 0,
+    reason TEXT
+);
 CREATE TABLE IF NOT EXISTS verifier_modules (
     module_name TEXT NOT NULL, version_sha256 TEXT NOT NULL, source TEXT NOT NULL,
     toolchain TEXT NOT NULL, mathlib_rev TEXT, dependencies TEXT NOT NULL, static_imports TEXT NOT NULL,
@@ -695,6 +707,8 @@ class ProofMeshDB:
                 if name not in worker_columns:
                     conn.execute(f"ALTER TABLE verifier_workers ADD COLUMN {name} {definition}")
             conn.execute("CREATE INDEX IF NOT EXISTS verifier_workers_member ON verifier_workers(member_id)")
+            if "attempts" not in {row[1] for row in conn.execute("PRAGMA table_info(verifier_consistency)")}:
+                conn.execute("ALTER TABLE verifier_consistency ADD COLUMN attempts TEXT NOT NULL DEFAULT '[]'")
             if "manual_cooldown_until" not in worker_columns:
                 conn.execute("""UPDATE verifier_workers SET manual_cooldown_until=cooldown_until
                     WHERE cooldown_reason='MANUAL'""")
@@ -749,6 +763,9 @@ class ProofMeshDB:
                                      ("submission_member_id", "TEXT"), ("submission_agent_id", "TEXT"),
                                      ("submission_lease_epoch", "INTEGER"), ("submission_id", "TEXT"),
                                      ("submission_request_digest", "TEXT"), ("capacity_request_key", "TEXT"),
+                                     ("sample_of_job_id", "TEXT"), ("sampled_worker_id", "TEXT"),
+                                     ("shared_verdict", "TEXT"),
+                                     ("cache_options", "TEXT"), ("source_sha256", "TEXT"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")

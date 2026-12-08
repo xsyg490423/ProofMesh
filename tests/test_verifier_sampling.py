@@ -1,0 +1,258 @@
+"""Content-addressed L1 cache and zero-trust shared-worker sampling contracts."""
+
+import json
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import asdict
+
+import pytest
+
+from proofmesh.db import ProofMeshDB
+from proofmesh.verifier import VerifyResult
+from proofmesh.verifier_health import HealthPolicy
+from proofmesh.verifier_pool import RemoteVerifier
+
+
+SOURCE = "theorem proofMeshCheck : True := by trivial\n"
+SIGNATURE = "theorem proofMeshCheck : True"
+SUCCESS = VerifyResult(True, True, [], "", "", 4, None, "mock", True)
+FAILURE = VerifyResult(False, True, ["unknown tactic"], "unknown tactic", "", 4, None, "mock", True)
+
+
+@pytest.fixture
+def db(tmp_path):
+    with closing(ProofMeshDB(tmp_path / "sampling.db")) as board:
+        yield board
+
+
+def ready(pool, worker="trusted", *, trusted=True, member=None, max_concurrency=1):
+    pool.record_heartbeat(worker, trusted=trusted, backend="mock", member_id=member, max_concurrency=max_concurrency,
+                          worker_version="2.11.0", capabilities={"kinds": ["L1", "AXIOMS"]})
+
+
+def queued_id(db):
+    with db.transaction(write=False) as conn:
+        return conn.execute("SELECT job_id FROM verification_jobs WHERE status='QUEUED' ORDER BY rowid DESC LIMIT 1").fetchone()[0]
+
+
+def verify_once(pool, db, source=SOURCE, *, allow_sorry=False, result=SUCCESS, forget_job=False):
+    clients = ThreadPoolExecutor(1)
+    def finish(value):
+        if forget_job:
+            with db.transaction() as conn:
+                conn.execute("DELETE FROM verification_jobs")
+        return value
+    try:
+        pending = clients.submit(pool.verify, source, SIGNATURE, allow_sorry=allow_sorry)
+        with db.verification_changed:
+            assert db.verification_changed.wait_for(lambda: pending.done() or queued_id(db) is not None, 2)
+            if pending.done():
+                return finish(pending.result(timeout=2))
+            job = pool.claim_job("trusted", trusted=True, backend="mock")["job"]
+            pool.complete_job(job["job_id"], "trusted", job["lease_epoch"], asdict(result), trusted=True)
+        return finish(pending.result(timeout=2))
+    finally:
+        clients.shutdown(wait=False, cancel_futures=True)
+
+
+def insert_draft(db, *, job_id="shared", source=SOURCE, allow_sorry=True, profile="basic", modules="[]"):
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allow_sorry,
+            required_profile,required_modules,created_at,trust_tier,preferred_member_id,baseline_id,max_attempts)
+            VALUES(?,'L1','mock',?,?,?,?,?,?,'DRAFT','alice','baseline',1)""",
+            (job_id, source, SIGNATURE, int(allow_sorry), profile, modules, time.time()))
+
+
+def complete(pool, db, job_id, worker, result=SUCCESS, *, trusted, member=None):
+    job = pool.claim_job(worker, trusted=trusted, backend="mock", member_id=member,
+                         only_own=not trusted)["job"]
+    assert job and job["job_id"] == job_id
+    pool.complete_job(job_id, worker, job["lease_epoch"], asdict(result), trusted=trusted, member_id=member)
+
+
+def test_trusted_result_is_content_addressed_and_guard_rechecked(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool)
+    first = verify_once(pool, db)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 1
+    second = verify_once(pool, db)
+    assert first.ok and second.ok and not first.cache_hit and second.cache_hit
+    assert pool._cache_hits == 1
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_jobs").fetchone()[0] == 1
+    invalid = pool.verify("import Fake\n" + SOURCE, SIGNATURE)
+    assert not invalid.ok and not invalid.cache_hit
+
+
+def test_draft_and_strict_results_are_isolated(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool)
+    assert verify_once(pool, db, allow_sorry=True).ok
+    assert not verify_once(pool, db, allow_sorry=False).cache_hit
+    assert pool._cache_misses == 2
+
+
+def test_untrusted_and_transient_results_are_never_cached(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=0)
+    ready(pool, "shared", trusted=False, member="alice")
+    insert_draft(db)
+    complete(pool, db, "shared", "shared", trusted=False, member="alice")
+    for diagnostic in ("remote verification timed out", "[Errno 28] No space left on device"):
+        ready(pool, "trusted")
+        insert_draft(db, job_id=diagnostic)
+        with db.transaction() as conn:
+            conn.execute("UPDATE verification_jobs SET trust_tier='AUTHORITATIVE',preferred_member_id=NULL WHERE job_id=?",
+                         (diagnostic,))
+        complete(pool, db, diagnostic, "trusted", VerifyResult.failure("mock", diagnostic), trusted=True)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 0
+
+
+def test_lru_eviction_uses_access_order_and_is_bounded(db):
+    pool = RemoteVerifier(db, "mock", result_cache_entries=2)
+    ready(pool)
+    one = SOURCE
+    two = SOURCE.replace("by trivial", "by exact True.intro")
+    three = SOURCE.replace("by trivial", "by simp")
+    verify_once(pool, db, source=one, forget_job=True)
+    verify_once(pool, db, source=two, forget_job=True)
+    assert verify_once(pool, db, source=one, forget_job=True).cache_hit
+    verify_once(pool, db, source=three, forget_job=True)
+    assert verify_once(pool, db, source=one, forget_job=True).cache_hit
+    assert not verify_once(pool, db, source=two, forget_job=True).cache_hit
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 2
+
+
+def test_sampling_enqueues_replay_before_source_cleanup_with_exact_environment(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=1, sampling_seed=7)
+    ready(pool, "shared", trusted=False, member="alice")
+    ready(pool)
+    insert_draft(db)
+    complete(pool, db, "shared", "shared", trusted=False, member="alice")
+    with db.transaction(write=False) as conn:
+        original = conn.execute("SELECT * FROM verification_jobs WHERE job_id='shared'").fetchone()
+        replay = conn.execute("SELECT * FROM verification_jobs WHERE sample_of_job_id='shared'").fetchone()
+    assert original["source"] == ""
+    assert replay["source"] == SOURCE and replay["status"] == "QUEUED"
+    assert replay["trust_tier"] == "AUTHORITATIVE" and replay["preferred_member_id"] is None
+    for field in ("baseline_id", "required_profile", "required_modules", "allow_sorry", "expected_signature"):
+        assert replay[field] == original[field]
+    assert json.loads(replay["shared_verdict"])[0] is True
+    with db.transaction(write=False) as conn:
+        health = conn.execute("SELECT total_sampled FROM verifier_consistency WHERE worker_id='shared'").fetchone()
+    assert health[0] == 1
+    complete(pool, db, replay["job_id"], "trusted", result=FAILURE, trusted=True)
+    with db.transaction(write=False) as conn:
+        health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
+    assert health["total_sampled"] == health["confirmed_divergences"] == 1
+
+
+def test_trusted_infra_fault_does_not_count_as_divergence(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=1)
+    ready(pool, "shared", trusted=False, member="alice")
+    ready(pool)
+    insert_draft(db)
+    complete(pool, db, "shared", "shared", trusted=False, member="alice")
+    replay = queued_id(db)
+    complete(pool, db, replay, "trusted", VerifyResult.failure("mock", "remote verification timed out"), trusted=True)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT confirmed_divergences FROM verifier_consistency WHERE worker_id='shared'").fetchone()[0] == 0
+
+
+def test_replay_compares_pass_fail_not_diagnostic_text(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=1)
+    ready(pool, "shared", trusted=False, member="alice")
+    ready(pool)
+    insert_draft(db)
+    complete(pool, db, "shared", "shared", FAILURE, trusted=False, member="alice")
+    other_failure = VerifyResult(False, True, ["different tactic"], "different tactic", "", 4, None, "mock", True)
+    complete(pool, db, queued_id(db), "trusted", other_failure, trusted=True)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT confirmed_divergences FROM verifier_consistency WHERE worker_id='shared'").fetchone()[0] == 0
+
+
+def test_three_divergences_trip_and_revoke_session_and_lease(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=1)
+    ready(pool, "shared", trusted=False, member="alice", max_concurrency=2)
+    ready(pool)
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verifier_admissions(token_hash,member_id,worker_id,tier,baseline_id,image,expires_at)
+            VALUES('session','alice','shared','shared','baseline','image',?)""", (time.time() + 100,))
+    for index in range(3):
+        insert_draft(db, job_id=f"shared-{index}")
+        complete(pool, db, f"shared-{index}", "shared", trusted=False, member="alice")
+        if index == 1:
+            with db.transaction() as conn:
+                conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,created_at,trust_tier,preferred_member_id)
+                    VALUES('held','L1','mock',?,?,'DRAFT','alice')""", (SOURCE, time.time()))
+            assert pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)["job"]["job_id"] == "held"
+        complete(pool, db, queued_id(db), "trusted", result=FAILURE, trusted=True)
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verifier_admissions WHERE worker_id='shared'").fetchone()[0] == 0
+        health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
+        assert health["confirmed_divergences"] == 3 and health["probe_pending"] == 1
+        assert conn.execute("SELECT status,worker_id FROM verification_jobs WHERE job_id='held'").fetchone()[:] == ("QUEUED", None)
+    blocked = pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)
+    assert blocked["job"] is None and blocked["cooldown_reason"] == "WORKER_CIRCUIT_OPEN"
+
+
+def test_five_independent_env_faults_in_twenty_attempts_trip_circuit(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=0,
+                          health_policy=HealthPolicy(env_streak=99, env_min_samples=99))
+    ready(pool, "shared", trusted=False, member="alice")
+    for index in range(5):
+        insert_draft(db, job_id=f"fault-{index}")
+        complete(pool, db, f"fault-{index}", "shared", VerifyResult.failure("mock", "[Errno 28] No space left on device"),
+                 trusted=False, member="alice")
+    with db.transaction(write=False) as conn:
+        health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
+        assert len(json.loads(health["env_faults"])) == 5 and health["probe_pending"] == 1
+    blocked = pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)
+    assert blocked["cooldown_reason"] == "WORKER_CIRCUIT_OPEN"
+
+
+def test_env_fault_window_only_counts_last_twenty_attempts(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=0,
+                          health_policy=HealthPolicy(env_streak=99, env_min_samples=99))
+    ready(pool, "shared", trusted=False, member="alice")
+    for index in range(25):
+        insert_draft(db, job_id=f"window-{index}")
+        result = (VerifyResult.failure("mock", "[Errno 28] No space left on device")
+                  if index < 4 or index == 24 else SUCCESS)
+        complete(pool, db, f"window-{index}", "shared", result, trusted=False, member="alice")
+    with db.transaction(write=False) as conn:
+        health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
+    attempts = json.loads(health["attempts"])[-20:]
+    assert len(attempts) == 20 and len(set(attempts) & set(json.loads(health["env_faults"]))) == 1
+    assert health["tripped_at"] is None
+
+
+def test_cooldown_requires_fresh_probe_before_readmission(db, tmp_path):
+    policy = dict(baseline={"lean_toolchain": "leanprover/lean4:v4.36.0", "lake_manifest_sha256": "a" * 64,
+                            "goldbach_commit": "b" * 40},
+                  images=["verifier@sha256:" + "c" * 64])
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_text(json.dumps(policy))
+    pool = RemoteVerifier(db, "lean", shared_sampling_rate=0, admission_policy=policy_path)
+    pool.record_heartbeat("shared", trusted=False, backend="lean", member_id="alice", worker_version="2.11.0",
+                          capabilities={"kinds": ["L1"], "toolchain": "leanprover/lean4:v4.36.0", "modules": ["Std"]})
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verifier_consistency(worker_id,member_id,tripped_at,cooldown_until,probe_pending,reason)
+            VALUES('shared','alice',?,?,1,'confirmed divergence')""", (time.time(), time.time() + 100))
+    with pytest.raises(PermissionError, match="cooldown"):
+        pool.admit("alice", "shared", tier="shared", baseline_id=pool.policy().baseline_id,
+                   image=policy["images"][0], probes=dict.fromkeys(("mathlib", "grh", "community"), True))
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_consistency SET cooldown_until=? WHERE worker_id='shared'", (time.time() - 1,))
+    with pytest.raises(PermissionError, match="fresh admission probe"):
+        pool.admit("alice", "shared", tier="shared", baseline_id=pool.policy().baseline_id,
+                   image=policy["images"][0], probes={})
+    grant = pool.admit("alice", "shared", tier="shared", baseline_id=pool.policy().baseline_id,
+                       image=policy["images"][0], probes=dict.fromkeys(("mathlib", "grh", "community"), True))
+    assert grant["session"]
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT probe_pending,cooldown_until FROM verifier_consistency WHERE worker_id='shared'").fetchone()[:] == (0, None)

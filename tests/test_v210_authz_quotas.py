@@ -201,9 +201,9 @@ def test_worker_reserve_during_synchronous_mcp(service):
 def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path):
     monkeypatch.setenv("PROOFMESH_MAX_INFLIGHT_JOBS_PER_MEMBER", "1")
     pool = RemoteVerifier(service.db, "mock", l1_timeout=5)
-    def check(member, draft):
+    def check(member, draft, source=SOURCE):
         with verification_requester(member):
-            return pool.verify(SOURCE, SIG, allow_sorry=draft)
+            return pool.verify(source, SIG, allow_sorry=draft)
     with ThreadPoolExecutor(2) as clients:
         first = clients.submit(check, "peer", False)
         job = pool.claim_job("worker", backend="mock", trusted=True, wait_seconds=2)["job"]
@@ -217,7 +217,7 @@ def test_member_job_limit_across_draft_and_strict(service, monkeypatch, tmp_path
             result = asdict(VerifyResult.failure("mock", "test"))
             pool.complete_job(job["job_id"], "worker", job["lease_epoch"], result, trusted=True)
             assert first.result().errors == ["test"]
-            again = clients.submit(check, "peer", False)
+            again = clients.submit(check, "peer", False, SOURCE.replace("by trivial", "by trivial "))
             next_job = pool.claim_job("otherworker", member_id="another", trusted=True, backend="mock")["job"]
             pool.complete_job(next_job["job_id"], "otherworker", next_job["lease_epoch"], result, member_id="another", trusted=True)
             assert other.result().errors == ["test"]

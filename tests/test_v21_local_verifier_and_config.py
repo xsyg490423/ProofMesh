@@ -160,6 +160,8 @@ def test_available_slot_and_own_priority(service):
         assert pool.pool_status()["workers"][0]["active_jobs"] == 1
         # Another draft arrives before the next heartbeat. The shared worker can take both jobs.
         more = clients.submit(service.verify_draft, "aliceRoot", "alice", "by trivial")
+        with pool.db.verification_changed:
+            assert pool.db.verification_changed.wait_for(lambda: pool.pool_status()["jobs"]["QUEUED"] == 2, 2)
         for expected in ("bob", "alice"):
             job = pool.claim_job("shared", trusted=True, backend="mock", member_id="gpu1", wait_seconds=2)["job"]
             assert job["preferred_member_id"] == expected and job["affinity_until"] == job["created_at"]

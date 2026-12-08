@@ -180,6 +180,19 @@ class AdmissionPolicy:
     def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")
+        if tier == "shared":
+            circuit = conn.execute("SELECT cooldown_until,probe_pending FROM verifier_consistency WHERE worker_id=?",
+                                   (worker_id,)).fetchone()
+            if circuit and circuit["cooldown_until"] is not None:
+                if now < circuit["cooldown_until"]:
+                    raise PermissionError("shared verifier circuit cooldown has not expired")
+                # issue() validates the fresh operator-defined admission probe below.
+                if circuit["probe_pending"] and (not isinstance(probes, dict) or not probes):
+                    raise PermissionError("a fresh admission probe is required after circuit cooldown")
+            # Admission itself is the fresh probe. Its caller supplied all required probes.
+            if circuit and circuit["probe_pending"] and isinstance(probes, dict) and probes:
+                conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
+                    cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE worker_id=?""", (worker_id,))
         if tier not in ("shared", "advanced") or (tier == "advanced" and worker_id not in self.advanced.get(member_id, ())):
             raise PermissionError("verifier tier is not authorized")
         if baseline_id != self.baseline_id or not isinstance(image, str) or image not in self.images:

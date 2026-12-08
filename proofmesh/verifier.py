@@ -114,6 +114,7 @@ class VerifyResult:
     resource_limits: dict | None = None
     failure_stage: str | None = None
     failure_source: str | None = None
+    cache_hit: bool = False
 
     @classmethod
     def failure(cls, backend, message):
