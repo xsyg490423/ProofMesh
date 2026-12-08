@@ -35,6 +35,7 @@ from .local_config import (PATH_KEYS, REPO_MARKERS, TOOLKIT_MARKERS, add_local_o
 from .invites import VERIFIER_ROLES, string
 from .service import ProofMeshService, member_identifier, task_identifier
 from .signatures import SignatureIndex, signature_index_ready
+from .module_registry import audit_and_publish
 from .smoke import run_smoke
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
 from .verifier import Verifier
@@ -846,6 +847,21 @@ def smoke_test(args):
     return 0
 
 
+def audit_module_command(args):
+    """Run the operator-only trusted module admission pipeline."""
+    result = audit_and_publish(args.module, project=args.project, baseline_id=args.baseline_id,
+                               profile=args.profile, registry=args.registry,
+                               artifact_dir=args.artifact_dir, lake=args.lake)
+    if args.json:
+        print_json(result)
+    else:
+        print(f"audited {result['module']} ({result['profile']})")
+        print(f"artifact: {result['artifact']}")
+        print(f"build_sha256: {result['build_sha256']}")
+        print(f"signature_index_sha256: {result['signature_index_sha256']}")
+    return 0
+
+
 def list_clients(args):
     rows = [{"id": client.id, "label": client.label, "harness": client.harness_id,
              "transport": client.transport, "config_path": client.config_path,
@@ -1141,6 +1157,16 @@ def main(argv=None):
     p.add_argument("--backend", choices=("mock", "lean"), default="mock")
     p.add_argument("--lean-project", type=Path)
     p.set_defaults(run=smoke_test)
+    p = commands.add_parser("audit-module", help="audit and atomically admit a trusted Lean module (operator only)")
+    p.add_argument("module", help="dotted Lean module name")
+    p.add_argument("--project", type=Path, required=True)
+    p.add_argument("--baseline-id", required=True)
+    p.add_argument("--profile", choices=("basic", "heavy"), default="basic")
+    p.add_argument("--registry", type=Path, required=True)
+    p.add_argument("--artifact-dir", type=Path, required=True)
+    p.add_argument("--lake", default="lake")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(run=audit_module_command)
     args = parser.parse_args(argv)
     try:
         return args.run(args) or 0

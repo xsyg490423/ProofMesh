@@ -18,7 +18,7 @@ from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from .capacity import Capacity
+from .capacity import Capacity, CompileLock, sample_memory
 from .guard import (_IMPORT_LINE_RE, check_lean_source, check_scoped_fragment, normalize_sublemma_hygiene,
                     signature_present, visible_source)
 from .local_config import build_lean_env, find_lake_in_dir
@@ -341,16 +341,26 @@ read -r start rest 2>/dev/null < /proc/uptime || start=-
 status=$?
 read -r end rest 2>/dev/null < /proc/uptime || end=-
 peak=-
+oom=-
 while IFS=: read -r id controllers group; do
     case ",$controllers," in
-        ,,) file="/sys/fs/cgroup${group%/}/memory.peak" ;;
-        *,memory,*) file="/sys/fs/cgroup/memory${group%/}/memory.max_usage_in_bytes" ;;
+        ,,) dir="/sys/fs/cgroup${group%/}"; file="$dir/memory.peak"; events="$dir/memory.events" ;;
+        *,memory,*) dir="/sys/fs/cgroup/memory${group%/}"; file="$dir/memory.max_usage_in_bytes"; events="$dir/memory.oom_control" ;;
         *) continue ;;
     esac
+    if [ -r "$events" ]; then
+        while read -r key value; do
+            if [ "$key" = oom_kill ]; then oom="$value"; break; fi
+        done < "$events"
+    fi
     if [ -r "$file" ] && read -r peak < "$file"; then break; fi
     peak=-
 done 2>/dev/null < /proc/self/cgroup
-printf '\n%s %s %s %s\n' "$0" "$start" "$end" "$peak"
+if [ "$oom" = - ]; then
+    printf '\n%s %s %s %s\n' "$0" "$start" "$end" "$peak"
+else
+    printf '\n%s %s %s %s %s\n' "$0" "$start" "$end" "$peak" "$oom"
+fi
 exit "$status"
 """
 
@@ -360,6 +370,7 @@ class _CompileUsage:
     peak_rss_mb: float | None = None
     container_startup_ms: int | None = None
     lean_compile_ms: int | None = None
+    cgroup_oom_kill: int | None = None
 
 
 _DOCKER_TRAILER_LIMIT = 256
@@ -371,12 +382,14 @@ def _read_docker_usage(output, marker, elapsed_ms):
     end = output.seek(0, os.SEEK_END)
     offset = max(0, end - _DOCKER_TRAILER_LIMIT)
     output.seek(offset)
-    trailer = re.search(rb"\n" + marker.encode() + rb" (\S+) (\S+) (\S+)\n\Z", output.read(_DOCKER_TRAILER_LIMIT))
+    trailer = re.search(rb"\n" + marker.encode() + rb" (\S+) (\S+) (\S+)(?: (\S+))?\n\Z", output.read(_DOCKER_TRAILER_LIMIT))
     usage = _CompileUsage()
     if trailer is None:
         return usage
     output.truncate(offset + trailer.start())
-    start, finish, peak = trailer.groups()
+    start, finish, peak, oom = trailer.groups()
+    if oom and re.fullmatch(rb"[0-9]{1,20}", oom):
+        usage.cgroup_oom_kill = int(oom)
     if re.fullmatch(rb"[0-9]{1,20}", peak):
         usage.peak_rss_mb = int(peak) / (1024 ** 2)
     if all(re.fullmatch(rb"[0-9]{1,12}\.[0-9]{2}", stamp) for stamp in (start, finish)):
@@ -907,7 +920,7 @@ class Verifier(VerificationChecks):
     def __init__(self, backend=None, project_dir=None, l2_image=None, max_concurrency=None,
                  l1_timeout=None, l2_timeout=None, lean_bin=None, goldbach_repo=None, toolkit_dir=None, *,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, l1_pids_limit=64, l1_cpus=2,
-                 unsafe_host_l1=False, require_l1_sandbox=False, allow_unsafe_host_env=True):
+                 unsafe_host_l1=False, require_l1_sandbox=False, allow_unsafe_host_env=True, compile_lock_path=None):
         self.l1_timeout = configured_timeout(l1_timeout, "l1_timeout", 180)
         self.l2_timeout = configured_timeout(l2_timeout, "l2_timeout", 930)
         if max_concurrency is None:
@@ -932,6 +945,7 @@ class Verifier(VerificationChecks):
                              "l1_sandbox=docker); for the compile-free demo backend pass "
                              "--verifier-backend mock or Verifier(\"mock\")")
         self.backend = backend or "lean"
+        self.compile_lock = CompileLock(enabled=self.backend == "lean", path=compile_lock_path)
         if self.backend not in {"lean", "mock"}:
             raise ValueError("backend must be lean or mock")
         if self.backend == "mock":
@@ -1053,6 +1067,7 @@ class Verifier(VerificationChecks):
         static_rejection = bool(errors)
         compiled = False
         usage = None
+        memory = None
         if not errors:
             if backend == "mock":
                 # A deterministic transport fixture. Recognize the demo's explicit failure.
@@ -1062,7 +1077,8 @@ class Verifier(VerificationChecks):
                 errors.append("PROOFMESH_L2_IMAGE is required for Docker preflight")
             else:
                 try:
-                    with self._compile_slots:
+                    with self.compile_lock.slot(), self._compile_slots:
+                        memory = sample_memory()
                         deadline = start + self.l2_timeout if l2 else None
                         if l2 and target_module:
                             with tempfile.TemporaryDirectory() as tmp:
@@ -1092,9 +1108,15 @@ class Verifier(VerificationChecks):
         resource_limits = {"timeout_seconds": self.l2_timeout if l2 else self.l1_timeout}
         if not l2 and self.active_sandbox != "none":
             resource_limits["memory"] = self.l1_memory_limit
+        timings = asdict(usage or _CompileUsage())
+        oom = timings.pop("cgroup_oom_kill")
+        if oom is not None:
+            resource_limits["compile_cgroup_oom_kill"] = oom
+        if memory is not None:
+            resource_limits["memory_pressure"] = memory.evidence(sample_memory())
         return VerifyResult(not errors, guard.ok, errors, " ".join(" ".join(errors).split())[:300],
                             fact, round((time.monotonic() - start) * 1000), backend=backend, compiler_checked=compiled,
-                            diagnostic="\n".join(errors)[:4096], **asdict(usage or _CompileUsage()),
+                            diagnostic="\n".join(errors)[:4096], **timings,
                             resource_limits=resource_limits, execution_class="LEAN_DIAG" if static_rejection else None)
 
     def verify_module(self, source, *, declarations, allowed_imports, trusted_suffix="",
@@ -1136,7 +1158,7 @@ class Verifier(VerificationChecks):
             # Preserve the reference bytes as a prefix, including its embedded
             # audits, but always elaborate the evaluator's current contract.
             source = self._reference_source(source, trusted_suffix)
-        with self._compile_slots:
+        with self.compile_lock.slot(), self._compile_slots:
             errors, checked, usage = self._compile(
                 source, False, False, audit_targets=targets, observed=observed, max_heartbeats=max_heartbeats,
                 embedded_audit=declarations if reviewed_source else (),
@@ -1347,6 +1369,8 @@ class Verifier(VerificationChecks):
                 if os.name == "nt":
                     paths.add(source_path.replace("\\", "/"))
             if code:
+                if usage.cgroup_oom_kill:
+                    return ["compiler cgroup reported an OOM kill"], False, usage
                 if code == 137:
                     return ["compiler process killed by sandbox OOM or SIGKILL (exit 137)"], False, usage
                 if code in (124, 143):
@@ -1410,7 +1434,7 @@ class Verifier(VerificationChecks):
                                              memory=self.l1_memory_limit, pids_limit=self.l1_pids_limit,
                                              cpus=self.l1_cpus, timeout=inner, kill_after=kill_after,
                                              use_systemd_scope=self.use_systemd_scope, **options)
-        with tempfile.TemporaryFile() as diagnostic:
+        with self.compile_lock.slot(), tempfile.TemporaryFile() as diagnostic:
             code, _ = run_compiler(command, output=diagnostic, cwd=self.project_dir, timeout=outer,
                                    local=False, lean_bin=self.lean_bin)
             if code:

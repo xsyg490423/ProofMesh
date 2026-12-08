@@ -1,5 +1,5 @@
 # Build with a clean, public-dependency-only Lake project as the context.
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim AS basic
 ARG LEAN_VERSION=4.36.0
 ARG TARGETARCH
 # SHA256 of lean-${LEAN_VERSION}-linux.tar.zst. The default is the digest GitHub publishes for the
@@ -10,7 +10,7 @@ ARG GOLDBACH_COMMIT
 ARG GOLDBACH_MANIFEST_SHA256
 ARG COMMUNITY_TARGETS
 ARG PROJECT_REVISION=$GOLDBACH_COMMIT
-LABEL org.opencontainers.image.revision="${PROJECT_REVISION}"
+LABEL org.opencontainers.image.revision="${PROJECT_REVISION}" org.proofmesh.verifier.profile="basic"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git zstd build-essential \
     && rm -rf /var/lib/apt/lists/*
 RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
@@ -41,3 +41,10 @@ RUN test "$(cat lean-toolchain)" = "leanprover/lean4:v${LEAN_VERSION}" \
         for target do printf '%s\n' "$target" | grep -Eq '^Conjectures(\.[A-Za-z][A-Za-z0-9_]*)+$' || exit 1; done && \
         lake build ResearchSupport.Defs GRH checklemma Conjectures.Demo.ProofMeshBaseline "$@"; \
     else lake build; fi
+
+# Supply the audited artifact tree as --build-context prewarmed=DIR with --target heavy.
+FROM basic AS heavy
+LABEL org.proofmesh.verifier.profile="heavy"
+COPY --from=prewarmed --chown=0:0 --chmod=0555 / /project/.lake/build/lib/lean/
+
+FROM basic AS verifier

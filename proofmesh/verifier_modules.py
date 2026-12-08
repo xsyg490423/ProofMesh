@@ -182,6 +182,10 @@ def _installed_libraries(project, lean_bin):
     return list(dict.fromkeys(libraries))
 
 
+def module_build_digest(hashes):
+    return hashlib.sha256(json.dumps(hashes).encode()).hexdigest()
+
+
 def _scanned_modules(output):
     _, marker, paths = output.partition("\0")
     if not marker:
@@ -206,7 +210,7 @@ def _scanned_modules(output):
             stem = file.removesuffix(".olean")
             hashes = [(suffix, checksums[stem + suffix]) for suffix in (".olean", ".olean.private", ".olean.server", ".ir")
                       if stem + suffix in checksums]
-            builds[names[0]] = (hashlib.sha256(json.dumps(hashes).encode()).hexdigest()
+            builds[names[0]] = (module_build_digest(hashes)
                                 if all(digest for _, digest in hashes) else None)
     inventory = dict(modules=sorted(builds),
                      module_builds=sorted(f"{name}@{digest}" for name, digest in builds.items() if digest))

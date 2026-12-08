@@ -48,8 +48,21 @@ private def signatures (modules : List String) : MetaM Json := do
     result := result.push (mod, Json.arr rows)
   return Json.mkObj result.toList
 
+/-- Audit every declaration owned by a module, including private/generated names. -/
+private def auditDeclarations (module : String) : MetaM Json := do
+  let env ← getEnv
+  let some idx := env.getModuleIdx? module.toName | throwError "module absent from environment"
+  let mut rows := #[]
+  for name in env.header.moduleData[idx]!.constNames do
+    let axioms ← collectAxioms name
+    rows := rows.push <| Json.mkObj [("name", toJson name.toString),
+      ("axioms", toJson (axioms.map Name.toString))]
+  return Json.mkObj [("module", toJson module), ("declarations", Json.arr rows)]
+
 /-- Run offline in the trusted, already-built dependency project. -/
 unsafe def main (args : List String) : IO Unit := do
+  let auditing := args.head? == some "--audit"
+  let args := if auditing then args.drop 1 else args
   let revision :: first :: rest := args | throw <| IO.userError "expected REVISION MODULE [MODULE ...]"
   let mods := first :: rest
   initSearchPath (← findSysroot)
@@ -58,5 +71,9 @@ unsafe def main (args : List String) : IO Unit := do
     |>.setBool `pp.universes true |>.setBool `pp.notation false
   let env ← importModules (mods.toArray.map fun m => { module := m.toName }) opts
     (loadExts := true)
+  if auditing then
+    let (data, _, _) ← (auditDeclarations first).toIO { fileName := "", fileMap := default, options := opts } { env }
+    IO.println data.compress
+    return
   let (data, _, _) ← (signatures mods).toIO { fileName := "", fileMap := default, options := opts } { env }
   IO.println <| (Json.mkObj [("revision", toJson revision), ("modules", data)]).compress

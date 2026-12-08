@@ -28,6 +28,7 @@ from urllib.request import Request
 from . import __version__
 from .http_transport import build_opener
 from .admission import AdmissionPolicy, validate_host_url
+from .capacity import MemoryPressure, sample_memory
 from .local_config import DEFAULT_CONFIG_PATHS, add_l1_options, add_local_options, load_verifier_config, resolve_local_paths
 from .import_gap import NoRedirect
 from . import goldbach
@@ -69,7 +70,7 @@ class VerifierWorker:
                  update_source=None, update_cooldown=300, argv=None, upgrader=None, reexec=None,
                  l1_sandbox=None, l1_image=None, l1_memory_limit=None, unsafe_host_l1=False, admission=None,
                  auto_select_image=False, classes=None, reserve_short_slot=False, build=None, baseline_policy=None, overlay_cache=None,
-                 selfcheck_interval=SELFCHECK_INTERVAL):
+                 selfcheck_interval=SELFCHECK_INTERVAL, compile_lock_path=None):
         if update_source is not None:
             build_upgrade_spec("1.0.0", update_source)
         if not math.isfinite(update_cooldown) or update_cooldown < 0:
@@ -106,7 +107,8 @@ class VerifierWorker:
                                  l1_sandbox=l1_sandbox, l1_image=l1_image, l1_memory_limit=l1_memory_limit,
                                  require_l1_sandbox=True, unsafe_host_l1=unsafe_host_l1, toolkit_dir=toolkit_dir, goldbach_repo=goldbach_repo,
                                  max_concurrency=max_concurrency, l1_timeout=l1_timeout, l2_timeout=l2_timeout,
-                                 allow_unsafe_host_env=False)
+                                 allow_unsafe_host_env=False, compile_lock_path=compile_lock_path)
+        self._memory_pressure = MemoryPressure()
         self.baseline_policy = baseline_policy or os.getenv("PROOFMESH_WORKER_BASELINE_POLICY")
         if not valid_interval(selfcheck_interval) and not (type(selfcheck_interval) in (int, float) and selfcheck_interval == 0):
             raise ValueError("selfcheck_interval must be between 0 and 86400 seconds")
@@ -133,7 +135,7 @@ class VerifierWorker:
         self.token = token
         self.worker_id = worker_id or "w-" + secrets.token_hex(4)
         worker_identity(self.worker_id, self.verifier.backend)
-        self.max_concurrency = max_concurrency
+        self.max_concurrency = 1 if self.verifier.compile_lock.enabled else max_concurrency
         self.poll_wait = poll_wait
         self.heartbeat_interval = heartbeat_interval
         self.kinds = ["L1", "AXIOMS"] + (["L2"] if self.verifier.l2_image else [])
@@ -280,6 +282,9 @@ class VerifierWorker:
             capabilities["selfcheck"] = {"interval_seconds": self.selfcheck_interval, "result": result}
             capabilities["selfcheck_sandbox"] = self.verifier.active_sandbox
             capabilities["selfcheck_instance"] = self._selfcheck_instance
+        if self.verifier.backend == "lean":
+            capabilities["memory_pressure"] = self._memory_pressure.status()
+            capabilities["trusted_module_profiles"] = True
         images = {}
         policy = AdmissionPolicy(self.baseline_policy) if self.baseline_policy else None
         l1_image = self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None
@@ -467,6 +472,15 @@ class VerifierWorker:
         return json.loads(data)
 
     def _job_overlays(self, job, stack, *, certificate=False):
+        if required := job.get("required_modules"):
+            image = (self.verifier.l2_image if job["kind"] == "L2" else
+                     self.verifier.l1_image if self.verifier.active_sandbox == "docker" else None)
+            if image != job.get("trusted_image") or not image:
+                raise ValueError("verifier dependency missing: configured image differs from the audited image")
+            image_id = local_image_id(image)
+            if not set(required) <= set(image_inventory(image_id)["module_builds"]):
+                raise ValueError("verifier dependency missing: image differs from the audited module builds")
+            return [], image_id
         profile = job.get("overlay_profile")
         if profile is None:
             return [], None
@@ -607,19 +621,28 @@ class VerifierWorker:
                 return False
             self._in_flight += 1
         try:
-            if probe:
-                try:
-                    self._run_selfcheck()
-                finally:
+            with self.verifier.compile_lock.slot(blocking=False) as available:
+                if not available or (self.verifier.backend == "lean" and self._memory_pressure.status()["paused"]):
+                    return False
+                if probe:
+                    try:
+                        self._run_selfcheck()
+                    finally:
+                        with self._lock:
+                            self._selfchecking = False
+                            probe = False
+                            self._lock.notify_all()
                     with self._lock:
-                        self._selfchecking = False
-                        self._lock.notify_all()
-                with self._lock:
-                    if self._selfcheck_reported is None or self._pending_image is not None:
-                        return False
-            return self._claim_and_execute(wait_seconds)
+                        if self._selfcheck_reported is None or self._pending_image is not None:
+                            return False
+                # Keep the shared slot available to local compilers between polls.
+                if self.verifier.compile_lock.enabled:
+                    wait_seconds = min(1, wait_seconds)
+                return self._claim_and_execute(wait_seconds)
         finally:
             with self._lock:
+                if probe:
+                    self._selfchecking = False
                 self._in_flight -= 1
                 switch_image = self._in_flight == 0 and self._pending_image is not None
                 self._lock.notify_all()
@@ -758,11 +781,14 @@ class VerifierWorker:
             return {"ok": False, "diagnostic": (str(exc) or type(exc).__name__).encode()[:8192].decode(errors="ignore")}
 
     def _verification_result(self, job):
+        memory = sample_memory() if self.verifier.backend == "lean" else None
         try:
             result = self._execute(job)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
             result = VerifyResult.failure(backend, str(exc))
+        if memory is not None:
+            result.resource_limits = dict(result.resource_limits or {}, memory_pressure=memory.evidence(sample_memory()))
         payload = result.receipt(provenance=job.get("supports_failure_provenance", False))
         if not job.get("supports_phase_timings"):
             # Older hosts require exactly their original VerifyResult fields.

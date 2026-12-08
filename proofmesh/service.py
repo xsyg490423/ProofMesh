@@ -43,11 +43,12 @@ from .signatures import DEFAULT_RESULTS, MAX_RESULTS, SignatureIndex, extension_
 from .skeleton import expand_skeleton, forwards_only_hole
 from .submissions import Submission
 from .toolkit_catalog import ToolkitCatalog, annotate_entry, load_task_scope
-from .verifier_modules import extension_imports
+from .verifier_modules import extension_imports, mathlib_import
+from .module_registry import TrustedModuleRegistry
 from .verifier_health import COOLDOWN_FIELDS
 from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, verification_overlays,
                             verification_priority, verification_requester, verification_submission,
-                            verification_task)
+                            verification_task, verification_trusted_versions)
 from .verifier import NO_VERIFIER_CAPACITY, Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
 
 # Queue and overview queries need proof presence without loading whole Lean terms.
@@ -288,13 +289,13 @@ def root_template(root, module_name, statement, imports, permitted, shared_prelu
 
 def insert_task(conn, task_id, module_name, statement, imports, backend, permitted,
                 root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                co_planners, priority, tags, dispatch_enabled, overlay_pins=None):
+                co_planners, priority, tags, dispatch_enabled, overlay_pins=None, trusted_module_versions=None):
     """Persist a validated frozen task, its root and any checked initial decomposition."""
     conn.execute("""INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend,
-                    allowed_imports,shared_prelude,overlay_pins,owner_planner,co_planners,priority,tags,dispatch_enabled)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    allowed_imports,shared_prelude,overlay_pins,trusted_module_versions,owner_planner,co_planners,priority,tags,dispatch_enabled)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                  (task_id, module_name, statement, json.dumps(imports), backend,
-                  json.dumps(sorted(permitted)), shared_prelude, json.dumps(overlay_pins or {}),
+                  json.dumps(sorted(permitted)), shared_prelude, json.dumps(overlay_pins or {}), json.dumps(trusted_module_versions or {}),
                   owner_planner, json.dumps(co_planners), priority, json.dumps(tags), dispatch_enabled))
     conn.execute("""INSERT INTO nodes(node_id,task_id,statement,imports,status,glue_proof,glue_helpers)
                     VALUES(?,?,?,?,?,?,?)""", (root, task_id, statement, json.dumps(imports),
@@ -1110,11 +1111,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
     def __init__(self, db: ProofMeshDB, verifier=None, tier_overrides=None, *,
                  max_active_leases_per_member=None, enable_metacognition=False, import_signature_index=None,
                  exploration_by_default=False, auto_pause_failure_threshold=None, toolkit_catalog=None,
-                 toolkit_verifier_ready_observed=True):
+                 toolkit_verifier_ready_observed=True, trusted_module_registry=None):
         self.tier_overrides = (load_tier_overrides(os.getenv("PROOFMESH_MODEL_TIERS_FILE"))
                                if tier_overrides is None else tier_overrides)
         self.db = db
         self.import_signatures = SignatureIndex(import_signature_index)
+        self.trusted_modules = TrustedModuleRegistry(trusted_module_registry) if trusted_module_registry else None
         self.toolkit_catalog = ToolkitCatalog(toolkit_catalog)
         self.toolkit_verifier_ready_observed = bool(toolkit_verifier_ready_observed)
         self.default_max_verify_attempts = None
@@ -1136,6 +1138,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         # submits proofs still compiles with Lean when a toolchain is present. Call sites that never
         # compile (read-only CLI readers, the demo) pass Verifier("mock") explicitly.
         self.verifier = verifier or Verifier()
+        if hasattr(self.verifier, "trusted_modules"):
+            self.verifier.trusted_modules = self.trusted_modules
         self._checked_templates = OrderedDict()
         self.host_credential_pattern = None
         self.member_tier_overrides = {}
@@ -1179,6 +1183,27 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if member is not None and "admin" not in roles and priority > self.planner_priority_cap:
             raise PermissionError(f"priority exceeds non-admin planner cap ({self.planner_priority_cap})")
         return priority
+
+    def _trusted_environment_error(self, conn, imports, versions, *, fresh=False):
+        if (self.trusted_modules is None and not versions) or self.verifier.backend == "mock":
+            return None
+        try:
+            baseline, profile, modules = TrustedModuleRegistry.requirements(imports, versions)
+        except (OSError, ValueError) as exc:
+            return str(exc)
+        if modules:
+            coverage = getattr(self.verifier, "has_online_coverage", None)
+            if coverage is None or not coverage(conn, kind="L1", baseline_id=baseline, profile=profile,
+                                                modules=modules, fresh=fresh, authoritative=True,
+                                                mathlib=any(map(mathlib_import, imports))):
+                return "No compatible online authoritative L1 verifier for audited modules: " + ", ".join(modules)
+        return None
+
+    def _task_signature_index(self, task):
+        snapshot = json.loads(task["trusted_module_versions"])
+        if not snapshot:
+            return self.import_signatures
+        return TrustedModuleRegistry.signature_index(snapshot, base=self.import_signatures)
 
     def _check_task_backend(self, conn):
         backend = self.verifier.backend
@@ -1318,8 +1343,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise PermissionError("participant role required")
         task_identifier(string(task_id, "task_id", 512))
         with self.db.transaction(write=False) as conn:
-            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
-        return self.import_signatures.page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
+            task = required(conn, "SELECT module_name,allowed_imports,trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        return self._task_signature_index(task).page(json.loads(task["allowed_imports"]), task["module_name"], module_name, offset)
 
     def search_task_imports(self, task_id, query, limit=DEFAULT_RESULTS, module_prefix=None, offset=0):
         """Search declaration names or types across the task's registered import index."""
@@ -1330,8 +1355,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if type(limit) is not int or not 1 <= limit <= MAX_RESULTS:
             raise ValueError(f"limit must be an integer from 1 to {MAX_RESULTS}")
         with self.db.transaction(write=False) as conn:
-            task = required(conn, "SELECT module_name,allowed_imports FROM tasks WHERE task_id=?", task_id)
-        return self.import_signatures.search(json.loads(task["allowed_imports"]),
+            task = required(conn, "SELECT module_name,allowed_imports,trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        return self._task_signature_index(task).search(json.loads(task["allowed_imports"]),
                                               task["module_name"], query, limit, module_prefix, offset)
 
     def search_toolkit_catalog(self, query, task_id=None, kind=None, stage=None,
@@ -1344,16 +1369,23 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         with self.db.transaction(write=False) as conn:
             task = load_task_scope(conn, task_id)
             environment_cache = {}
+            frozen = (required(conn, "SELECT trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+                      if task is not None else None)
+            try:
+                signatures = self._task_signature_index(frozen) if frozen else self.import_signatures
+            except (OSError, ValueError):
+                signatures = SignatureIndex()
 
             def verifier_ready(module):
                 return self._template_environment_error(
-                    conn, [module], json.dumps(task["overlay_pins"]), environment_cache) is None
+                    conn, [module], json.dumps(task["overlay_pins"]), environment_cache,
+                    frozen["trusted_module_versions"]) is None
 
             return self.toolkit_catalog.search(query, task_id=task_id, kind=kind, stage=stage,
                                                only_importable=only_importable, limit=limit, offset=offset,
                                                annotate=lambda entry: annotate_entry(
                                                    entry, task,
-                                                   signature_index_ready=self._signature_index_ready,
+                                                   signature_index_ready=lambda module: self._signature_index_ready(module, signatures),
                                                    verifier_ready=(verifier_ready if task is not None
                                                                    and self.toolkit_verifier_ready_observed else None)))
 
@@ -1461,6 +1493,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         if allowed_imports is not None:
             permitted.update(module_names(allowed_imports))
         imports = modules(imports, module_name, permitted)
+        trusted_versions = (self.trusted_modules.freeze(permitted)
+                            if self.trusted_modules is not None and self.verifier.backend != "mock" else {})
         statement = proposition(frozen_statement, permitted)
         helpers = scoped_fragment(helpers, "helpers", empty=True)
         children = [] if child_specs is None else child_nodes(
@@ -1479,9 +1513,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if not guard.ok:
                 raise ValueError("; ".join(guard.errors))
         root_node = root_template(root, module_name, statement, imports, permitted, shared_prelude)
+        root_node["trusted_module_versions"] = trusted_versions
         glue_imports = self._imports(imports, children)
         with self.db.transaction(write=False) as conn:
-            pins = self.verifier.module_pins(conn, permitted)
+            if error := self._trusted_environment_error(conn, glue_imports, trusted_versions):
+                raise ValueError(error)
+            pins = self.verifier.module_pins(conn, permitted) if not trusted_versions else {}
             if overlay_pins is not None:
                 if not isinstance(overlay_pins, dict) or any(
                         name not in pins or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
@@ -1493,12 +1530,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if pins:
                 overlay_plan(conn, extension_imports(glue_imports), pins)
             root_node["overlay_pins"] = pins
-            with verification_overlays(pins):
+            with verification_overlays(pins), verification_trusted_versions(trusted_versions):
                 environment_error = self.verifier.template_environment_error(conn, glue_imports)
         if environment_error and (shared_prelude or children):
             raise ValueError(environment_error)
         result = None
-        with verification_priority(priority), verification_overlays(pins):
+        with verification_priority(priority), verification_overlays(pins), verification_trusted_versions(trusted_versions):
             if children:
                 self._check_shared_prelude(root_node)
                 self._check_child_templates(root_node, children, {})
@@ -1514,10 +1551,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 self._check_template(root_node)
         with self.db.transaction() as conn:
             self._check_task_backend(conn)
+            if error := self._trusted_environment_error(conn, glue_imports, trusted_versions, fresh=True):
+                raise ValueError(error)
             self._validate_planners(conn, co_planners + ([owner_planner] if owner_planner else []))
             insert_task(conn, task_id, module_name, statement, imports, self.verifier.backend, permitted,
                         root, children, glue_proof, helpers, shared_prelude, owner_planner,
-                        co_planners, priority, tags, dispatch_enabled, pins)
+                        co_planners, priority, tags, dispatch_enabled, pins, trusted_versions)
             if (self.exploration_by_default or self.exploration_access == "none") and owner_planner:
                 exploration.check_credential(conn, member)
                 self._validate_exploration_owner(conn, task_id)
@@ -2373,16 +2412,18 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 aggregate_latest = latest[node_id]
         return by_node, summarise(aggregate, aggregate_latest)
 
-    def _template_environment_error(self, conn, imports, pins_json, environment_cache):
+    def _template_environment_error(self, conn, imports, pins_json, environment_cache, trusted_json):
         """Share #196's exact online-worker coverage check with catalogue annotations."""
-        key = (tuple(sorted(imports)), pins_json)
+        key = (tuple(sorted(imports)), pins_json, trusted_json)
         if key not in environment_cache:
-            with verification_overlays(json.loads(pins_json)):
-                environment_cache[key] = self.verifier.template_environment_error(conn, key[0])
+            snapshot = json.loads(trusted_json)
+            error = self._trusted_environment_error(conn, imports, snapshot)
+            with verification_overlays(json.loads(pins_json)), verification_trusted_versions(snapshot):
+                environment_cache[key] = error or self.verifier.template_environment_error(conn, key[0])
         return environment_cache[key]
 
     def _node_solvability(self, conn, node, nodes_by_id, pins_json, failure, environment_cache, mounted_cache,
-                          *, claimable):
+                          *, claimable, trusted_json, signature_index):
         status = node["status"]
         depends_on = node.get("depends_on", [])
         if isinstance(depends_on, str):
@@ -2401,7 +2442,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = tuple(sorted(imports))
 
         def environment_error(required):
-            return self._template_environment_error(conn, required, pins_json, environment_cache)
+            return self._template_environment_error(conn, required, pins_json, environment_cache, trusted_json)
 
         error = environment_error(imports)
         module_names = sorted(name for name in imports if extension_module(name))
@@ -2410,12 +2451,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         else:
             mounted = {}
             for name in module_names:
-                key = (name, pins_json)
+                key = (name, pins_json, trusted_json)
                 if key not in mounted_cache:
                     mounted_cache[key] = environment_error((name,)) is None
                 mounted[name] = mounted_cache[key]
         modules = [dict(name=name, mounted=mounted[name],
-                        signature_index_ready=self._signature_index_ready(name))
+                        signature_index_ready=self._signature_index_ready(name, signature_index))
                    for name in module_names]
         environment_ready = error is None
         signature_index_ready = all(module["signature_index_ready"] for module in modules)
@@ -2440,12 +2481,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return dict(ready=ready, environment_ready=environment_ready,
                     dependencies_ready=dependencies_ready,
                     signature_index_ready=signature_index_ready,
-                    signature_index_revision=self.import_signatures.revision,
+                    signature_index_revision=signature_index.revision,
                     modules=modules, blockers=blockers,
                     failure_history=failure, tags=tags)
 
-    def _signature_index_ready(self, module):
-        return signature_index_ready(self.import_signatures, module)
+    def _signature_index_ready(self, module, index=None):
+        return signature_index_ready(index or self.import_signatures, module)
 
     @staticmethod
     def _task_solvability(node_solvability, failure):
@@ -2488,6 +2529,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         parents = {node.get("parent_node_id") for node in nodes
                    if node["status"] != "PRUNED" and node.get("parent_node_id") is not None}
         failures, task_failure = self._failure_solvability(conn, task_id)
+        task = required(conn, "SELECT trusted_module_versions FROM tasks WHERE task_id=?", task_id)
+        try:
+            signatures = self._task_signature_index(task)
+        except (OSError, ValueError):
+            signatures = SignatureIndex()
         node_solvability = {}
         for node in nodes:
             open_leaf = (task_eligible and node["status"] == "OPEN"
@@ -2498,10 +2544,11 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                     "total": 0, "by_class": {}, "latest_failure_class": None,
                     "latest_failure_id": None, "same_cause_failure_count": 0,
                     "known_missing_prerequisites": [],
-                }), environment_cache, mounted_cache, claimable=open_leaf)
+                }), environment_cache, mounted_cache, claimable=open_leaf,
+                trusted_json=task["trusted_module_versions"], signature_index=signatures)
             node_solvability[node["node_id"]] = {**item, "open": open_leaf}
         task_solvability = self._task_solvability(node_solvability, task_failure)
-        task_solvability["signature_index_revision"] = self.import_signatures.revision
+        task_solvability["signature_index_revision"] = signatures.revision
         return ({node_id: {key: value for key, value in item.items() if key != "open"}
                  for node_id, item in node_solvability.items()}, task_solvability)
 
@@ -2887,7 +2934,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     @staticmethod
     def _node(conn, node_id):
-        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,
+        node = required(conn, f"""SELECT n.*,t.module_name,t.backend,t.allowed_imports,t.shared_prelude,t.overlay_pins,t.trusted_module_versions,
                                         t.priority AS task_priority,
                                         t.tags AS task_tags,
                                         {exploration.GATEWAY_PAUSED} AS focus_paused,
@@ -2897,6 +2944,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         node["imports"] = json.loads(node["imports"])
         node["allowed_imports"] = set(json.loads(node["allowed_imports"]))
         node["overlay_pins"] = json.loads(node["overlay_pins"] or "{}")
+        node["trusted_module_versions"] = json.loads(node["trusted_module_versions"])
         node["task_imports"] = json.loads(node["task_imports"])
         dependencies = conn.execute("""SELECT n.node_id,n.statement,n.imports FROM json_each(?) dep
                                        JOIN nodes n ON n.node_id=dep.value AND n.task_id=?
@@ -3054,8 +3102,12 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             raise ModelTierDenied(f"tier {caller_tier} may only claim holes from a higher-tier model's submit_skeleton")
         if node["backend"] != self.verifier.backend:
             raise ValueError("server verifier backend differs from task backend")
-        with verification_overlays(node["overlay_pins"]):
-            error = self.verifier.template_environment_error(conn, self._imports(node["imports"], node["deps"]))
+        imports = self._imports(node["imports"], node["deps"])
+        error = self._trusted_environment_error(conn, imports, node["trusted_module_versions"], fresh=True)
+        if error:
+            raise ValueError(error)
+        with verification_overlays(node["overlay_pins"]), verification_trusted_versions(node["trusted_module_versions"]):
+            error = self.verifier.template_environment_error(conn, imports)
         if error:
             raise ValueError(error)
 
@@ -3102,8 +3154,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
 
     def _template_inputs(self, node):
         context = self._proof_context(node)
+        versions = tuple(sorted((name, entry["artifact_path"])
+                                for name, entry in node.get("trusted_module_versions", {}).get("modules", {}).items()))
         return (self.verifier, context["template"], context["signature"], node["module_name"],
-                tuple(context["allowed_imports"]), tuple(sorted(node["overlay_pins"].items())))
+                tuple(context["allowed_imports"]), tuple(sorted(node["overlay_pins"].items())), versions)
 
     def _check_shared_prelude(self, node):
         if not node["shared_prelude"]:
@@ -3111,8 +3165,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         imports = self._imports(node["imports"], node["deps"])
         sig = "theorem proofMeshSharedCheck : True"
         source = shared_header(imports, node["shared_prelude"]) + sig + " := by trivial\n"
-        key = (self.verifier, source, sig, node["module_name"], tuple(sorted(node["allowed_imports"])),
-               tuple(sorted(node["overlay_pins"].items())))
+        _, _, _, target, allowed, pins, versions = self._template_inputs(node)
+        key = (self.verifier, source, sig, target, allowed, pins, versions)
         self._check_template_source(key, node["node_id"], task_id=node.get("task_id"), strict=True)
 
     def _check_template(self, node):
@@ -3122,7 +3176,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         return key
 
     def _check_template_source(self, key, node_id, *, task_id=None, strict=False):
-        verifier, source, signature, target, allowed, pins = key
+        verifier, source, signature, target, allowed, pins, _ = key
         with self.db.lock:
             if key in self._checked_templates:
                 self._checked_templates.move_to_end(key)
@@ -3207,7 +3261,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         ranked = []
         environments = {}
         mounted_environments = {}
-        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,overlay_pins,
+        for row in conn.execute(f"""SELECT task_id,module_name,owner_planner,priority,tags,overlay_pins,trusted_module_versions,
                                 {exploration.GATEWAY_TASK} AS gateway_created FROM tasks t
                                 WHERE status='ACTIVE' AND dispatch_enabled=1 AND backend=?
                                   AND NOT {exploration.GATEWAY_PAUSED} ORDER BY task_id""",
@@ -3217,6 +3271,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 continue
             task = dict(row)
             pins = task.pop("overlay_pins") or "{}"
+            trusted_versions = task.pop("trusted_module_versions")
             gateway_created = task.pop("gateway_created")
             task["tags"] = json.loads(task["tags"])
             if CATALOGUE_PAUSE_TAG in task["tags"] or not required_tags.issubset(task["tags"]):
@@ -3262,13 +3317,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 if ready_only and not solvability["ready"]:
                     continue
                 imports = tuple(sorted(set(node_imports[key]).union(*(node_imports[dep] for dep in node["depends_on"]))))
-                environment = (imports, pins)
-                if environment not in environments:
-                    with verification_overlays(json.loads(pins)):
-                        environments[environment] = self.verifier.template_environment_error(conn, imports)
-                if environments[environment]:
+                error = self._template_environment_error(conn, imports, pins, environments, trusted_versions)
+                if error:
                     if unavailable is not None:
-                        unavailable[node["node_id"]] = environments[environment]
+                        unavailable[node["node_id"]] = error
                     continue
                 fit = tier_distance(caller["tier"], node["difficulty"], node["preferred_tier"])
                 families = failed[key]

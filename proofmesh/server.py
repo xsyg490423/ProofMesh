@@ -1535,6 +1535,8 @@ def host_parser():
     parser.add_argument("--verifier-mode", choices=("local", "remote"), default=os.getenv("PROOFMESH_VERIFIER_MODE", "local"))
     parser.add_argument("--import-signature-index", default=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                         help="offline JSON index of public Lean signatures for registered extension modules")
+    parser.add_argument("--trusted-module-registry", type=Path, default=os.getenv("PROOFMESH_TRUSTED_MODULE_REGISTRY") or None,
+                        help="operator-only module registry (Lean default: trusted_modules.json next to the DB)")
     parser.add_argument("--toolkit-catalog", default=os.getenv("PROOFMESH_TOOLKIT_CATALOG"),
                         help="offline JSON snapshot of reusable toolkit kits and route barriers")
     parser.add_argument("--verifier-admission-policy", default=os.getenv("PROOFMESH_VERIFIER_ADMISSION_POLICY"),
@@ -1630,9 +1632,11 @@ def build_service(args, db, parser, tokens):
                             project_dir=paths["lean_project"], lean_bin=paths["lean_bin"],
                             l2_image=args.l2_image or config.get("l2_image"), toolkit_dir=paths["toolkit_dir"],
                             goldbach_repo=paths["goldbach_repo"], **timeouts)
+    registry = args.trusted_module_registry or Path(args.db).with_name("trusted_modules.json")
     service = ProofMeshService(db, verifier, tier_overrides=overrides,
                                max_active_leases_per_member=args.max_active_leases_per_member,
                                enable_metacognition=args.metacognition, import_signature_index=args.import_signature_index,
+                               trusted_module_registry=registry if verifier.backend == "lean" else None,
                                auto_pause_failure_threshold=args.failure_pause_threshold, toolkit_catalog=args.toolkit_catalog)
     for key, value in workflow_settings(args).items():
         setattr(service, key, value)

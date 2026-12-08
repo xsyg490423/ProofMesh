@@ -14,6 +14,7 @@ from .attribution import canonical_member
 from .model_tiers import MODEL_TIERS, NODE_DIFFICULTIES
 from .overlays import merged_overlay_plan
 from .guard import check_lean_source
+from .signatures import extension_module
 from .submissions import mark_job_submission
 from .verifier import VerifyResult, apply_execution_class, configured_timeout
 from .verifier_health import log_event, record_event
@@ -99,7 +100,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY, module_name TEXT NOT NULL, frozen_statement TEXT NOT NULL,
     imports TEXT NOT NULL, backend TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'ACTIVE',
     merged_source TEXT, merge_error TEXT, merge_version INTEGER NOT NULL DEFAULT 0,
-    allowed_imports TEXT NOT NULL DEFAULT '[]',
+    allowed_imports TEXT NOT NULL DEFAULT '[]', trusted_module_versions TEXT NOT NULL DEFAULT '{}',
     shared_prelude TEXT NOT NULL DEFAULT '', overlay_pins TEXT NOT NULL DEFAULT '{}', owner_planner TEXT, co_planners TEXT NOT NULL DEFAULT '[]',
     priority INTEGER NOT NULL DEFAULT 10 CHECK(priority BETWEEN 1 AND 100), tags TEXT NOT NULL DEFAULT '[]',
     dispatch_enabled INTEGER NOT NULL DEFAULT 1 CHECK(dispatch_enabled IN (0,1))
@@ -365,6 +366,7 @@ CREATE TABLE IF NOT EXISTS verification_jobs (
     source TEXT NOT NULL, expected_signature TEXT, allow_sorry INTEGER NOT NULL DEFAULT 0, target_module TEXT,
     allowed_imports TEXT NOT NULL DEFAULT '[]', required_imports TEXT NOT NULL DEFAULT '[]',
     requires_mathlib INTEGER NOT NULL DEFAULT 0,
+    required_profile TEXT NOT NULL DEFAULT 'basic', required_modules TEXT NOT NULL DEFAULT '[]',
     overlay_modules TEXT NOT NULL DEFAULT '[]', overlay_profile TEXT,
     audit_target TEXT, worker_id TEXT, worker_member_id TEXT,
     lease_epoch INTEGER NOT NULL DEFAULT 0, lease_expires_at REAL, attempts INTEGER NOT NULL DEFAULT 0,
@@ -755,6 +757,24 @@ class ProofMeshDB:
             if "content_sha256" in registry_columns:
                 conn.execute("ALTER TABLE verifier_modules RENAME COLUMN content_sha256 TO version_sha256")
             task_columns = {r["name"] for r in conn.execute("PRAGMA table_info(tasks)")}
+            if "trusted_module_versions" not in task_columns:
+                conn.execute("ALTER TABLE tasks ADD COLUMN trusted_module_versions TEXT NOT NULL DEFAULT '{}'")
+            if "required_profile" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_profile TEXT")
+            if "required_modules" not in job_columns:
+                conn.execute("ALTER TABLE verification_jobs ADD COLUMN required_modules TEXT NOT NULL DEFAULT '[]'")
+            if "required_profile" not in job_columns:
+                conn.execute("UPDATE verification_jobs SET required_profile='basic' WHERE backend='mock'")
+                # Never silently grant a legacy extension job basic capability.  Source
+                # imports are inspected as well as old metadata (which may be incomplete).
+                if "source" in job_columns:
+                    pending = conn.execute("""SELECT job_id,source,required_imports FROM verification_jobs
+                        WHERE backend='lean' AND status IN ('QUEUED','CLAIMED')""").fetchall()
+                    for job in pending:
+                        imports = check_lean_source(job["source"], allow_sorry=True).imports
+                        required = json.loads(job["required_imports"])
+                        if not any(extension_module(name.partition("@")[0]) for name in [*imports, *required]):
+                            conn.execute("UPDATE verification_jobs SET required_profile='basic' WHERE job_id=?", (job["job_id"],))
             if "overlay_pins" not in task_columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN overlay_pins TEXT NOT NULL DEFAULT '{}'")
             certificate_columns = {r["name"] for r in conn.execute("PRAGMA table_info(certificate_jobs)")}

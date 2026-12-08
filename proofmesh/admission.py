@@ -20,6 +20,7 @@ BASELINE_FIELDS = {"lean_toolchain": TOOLCHAIN, "lake_manifest_sha256": SHA256}
 PROJECT_REVISION = "project_revision"
 PROBE_MODULE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*")
 PROBES = ("mathlib", "grh", "community")
+MODULE_BUILD = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*@[a-f0-9]{64}")
 
 
 def validate_host_url(url, *, secure_for=None):
@@ -59,7 +60,8 @@ class AdmissionPolicy:
     def __init__(self, path):
         data = json.loads(Path(path).read_text(encoding="utf-8"))
         if (not isinstance(data, dict) or data.keys() - {"baseline", "images", "revoked_images",
-                                                        "advanced_workers", "session_seconds", "probes"}
+                                                        "advanced_workers", "session_seconds", "probes",
+                                                        "image_profiles", "profiles", "image_profiles_version", "worker_bindings"}
                 or not {"baseline", "images"} <= data.keys()):
             raise ValueError("verifier policy requires baseline and images")
         baseline = data["baseline"]
@@ -76,6 +78,47 @@ class AdmissionPolicy:
                                  _names(data.get("revoked_images", []), IMAGE, "revoked_images"))
         self.images = frozenset(image for image in _names(data["images"], IMAGE, "images")
                                 if image.partition("@")[2] not in self.revoked)
+        raw_profiles = data.get("image_profiles", data.get("profiles", {}))
+        if not isinstance(raw_profiles, dict):
+            raise ValueError("image_profiles must be a mapping")
+        if raw_profiles and data.get("image_profiles_version") != 1:
+            raise ValueError("image_profiles requires image_profiles_version=1")
+        if "image_profiles_version" in data and type(data["image_profiles_version"]) is not int:
+            raise ValueError("invalid image_profiles_version")
+        if data.get("image_profiles_version", 1) != 1:
+            raise ValueError("unsupported image_profiles_version")
+        self.version = fingerprint(data)
+        self.image_profiles = {}
+        approved = _names(data["images"], IMAGE, "images")
+        for image, value in raw_profiles.items():
+            if (image not in approved or not isinstance(value, dict)
+                    or value.keys() != {"profile", "prewarmed_modules", "baseline_id"}):
+                raise ValueError("image_profiles must describe approved images")
+            profile = value["profile"]
+            if profile not in ("basic", "heavy"):
+                raise ValueError("image profile must be basic or heavy")
+            modules = _names(value["prewarmed_modules"], MODULE_BUILD, "prewarmed_modules")
+            if value["baseline_id"] != self.baseline_id:
+                raise ValueError("image profile baseline_id does not match policy baseline")
+            if image in self.images:
+                self.image_profiles[image] = dict(profile=profile, prewarmed_modules=tuple(sorted(modules)),
+                                                  baseline_id=self.baseline_id)
+        for image in self.images:
+            self.image_profiles.setdefault(image, dict(profile="basic", prewarmed_modules=(),
+                                                       baseline_id=self.baseline_id))
+        bindings = data.get("worker_bindings", {})
+        if not isinstance(bindings, dict):
+            raise ValueError("worker_bindings must be a mapping")
+        self.worker_bindings = {}
+        for worker, binding in bindings.items():
+            if (not isinstance(worker, str) or not WORKER.fullmatch(worker)
+                    or not isinstance(binding, dict) or not {"member_id", "image"} <= binding.keys()
+                    or binding.keys() - {"member_id", "image", "l2_image"}
+                    or not isinstance(binding["member_id"], str) or not MEMBER.fullmatch(binding["member_id"])
+                    or binding["image"] not in approved
+                    or binding.get("l2_image", binding["image"]) not in approved):
+                raise ValueError("invalid worker_bindings")
+            self.worker_bindings[worker] = dict(binding)
         advanced = data.get("advanced_workers", {})
         if not isinstance(advanced, dict) or any(not MEMBER.fullmatch(member) for member in advanced):
             raise ValueError("invalid advanced verifier members")
@@ -92,7 +135,41 @@ class AdmissionPolicy:
                     advanced=worker_id in allowed if worker_id is not None else bool(allowed), session_seconds=self.ttl)
         if self.probes is not None:
             description["probes"] = self.probes
+        description["image_profiles"] = {image: dict(value, prewarmed_modules=list(value["prewarmed_modules"]))
+                                          for image, value in self.image_profiles.items()}
         return description
+
+    def image_profile(self, image):
+        """Return the operator-authoritative profile for an approved image."""
+        if image not in self.images:
+            return None
+        return self.image_profiles[image]
+
+    def authorized_environment(self, worker_id, member_id, capabilities, *, kind="L1"):
+        """Derive coverage from an operator binding; live inventory only narrows it.
+
+        Legacy policies retain basic base-only eligibility. They never gain extension
+        coverage from a worker's self-reported image, profile or module list.
+        """
+        field = "l2_modules" if kind == "L2" else "modules"
+        binding = self.worker_bindings.get(worker_id)
+        if binding is None:
+            return dict(profile="basic", modules=[], baseline_id=self.baseline_id, image=None)
+        if binding["member_id"] != member_id:
+            return None
+        image = binding.get("l2_image", binding["image"]) if kind == "L2" else binding["image"]
+        manifest = self.image_profile(image)
+        if (manifest is None or capabilities.get(field + "_image") != image
+                or capabilities.get(field + "_baseline_id") != self.baseline_id):
+            return None
+        live = capabilities.get("l2_module_builds" if kind == "L2" else "module_builds", [])
+        names = capabilities.get(field, [])
+        if not isinstance(live, list) or not isinstance(names, list):
+            return None
+        available = sorted(ref for ref in manifest["prewarmed_modules"]
+                           if ref in live and ref.partition("@")[0] in names)
+        return dict(profile=manifest["profile"], modules=available,
+                    baseline_id=self.baseline_id, image=image)
 
     def has_current_grant(self, conn, member_id, worker_id, now):
         grants = conn.execute("""SELECT image FROM verifier_admissions
