@@ -1126,6 +1126,10 @@ class RemoteVerifier(VerificationChecks):
                     remaining = min(remaining, job["lease_expires_at"] - time.time())
                 if remaining <= 0:
                     self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
+                # Recovered submissions can be completed by a Host with its own
+                # SQLite connection and condition variable.
+                if submission:
+                    remaining = min(remaining, 1)
                 self._cond.wait(max(0.05, remaining))
 
     def record_heartbeat(self, worker_id, *, member_id=None, trusted: bool, backend, max_concurrency=1, active_jobs=0,

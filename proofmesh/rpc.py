@@ -35,6 +35,7 @@ PROVER_TOOLS = {
     "claim_next_node": "Lease the highest ranked eligible open node. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "claim_node": "Lease an open node and fetch its standalone template, failure history and checkpoint. Tiers C and U can only fill holes from S/A submit_skeleton submissions or existing B-tier skeletons.",
     "verify_draft": "Check a proof term against the frozen signature and renew the lease. Drafts may use sorry. Optional lease_epoch and submission_id make reconnect status and retry receipts durable.",
+    "get_verification_job": "Poll the status and result of a verification job you submitted.",
     "submit_proof": "Strictly check a complete proof term and commit a leaf.",
     "submit_skeleton": "S/A only. Before proving independent sub-lemmas, consider submitting a leased node’s skeleton to dispatch 1–8 named, closed have-holes (no free local variables) as async child nodes. Best for medium-granularity sub-lemmas (avoid splitting trivial 1–2 line tactics); set keep_hole to retain one hard hole immediately while chore holes run asynchronously. Use a full proof when no lower-tier capacity is available.",
     "submit_refinement": "S/A only. Commit 2–4 closed child propositions and a proof term using their node IDs as hypotheses.",
@@ -176,9 +177,17 @@ def tool_definition(name):
                 "to the Host administrator when requesting a tier override."
             )
         elif key == "child_specs":
-            bounds = (2, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node", "run_red_team_audit") else 1, 8)
+            bounds = (0, 4) if name == "submit_refinement" else (0 if name in ("propose_replan", "replan_node", "run_red_team_audit") else 1, 8)
             items = PLANNER_CHILD_SCHEMA if name in ("create_task", "replan_node") else CHILD_SCHEMA
             schema = {"type": "array", "items": items, "minItems": bounds[0], "maxItems": bounds[1]}
+        elif key == "wait_seconds":
+            schema = {"type": "number", "minimum": 0, "default": 10,
+                      "description": "Seconds to wait for the result, clamped to 30. Use 0 to enqueue and return immediately."}
+        elif key == "shared_child_ids":
+            schema = {"type": "array", "maxItems": 8, "uniqueItems": True,
+                      "items": {"anyOf": [{"type": "string"}, {"type": "object", "required": ["node_id", "version"],
+                          "properties": {"node_id": {"type": "string"}, "version": {"type": "integer", "minimum": 1}},
+                          "additionalProperties": False}]}}
         elif key == "keep_children":
             schema = {"type": "array", "items": {"type": "string"}, "maxItems": 8, "uniqueItems": True}
         elif name == "review_exploration_candidate" and key == "action":

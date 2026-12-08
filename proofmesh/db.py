@@ -141,6 +141,14 @@ CREATE TABLE IF NOT EXISTS nodes (
     hypothesis_changes TEXT
 );
 CREATE INDEX IF NOT EXISTS task_nodes ON nodes(task_id, parent_node_id);
+CREATE TABLE IF NOT EXISTS node_edges (
+    task_id TEXT NOT NULL REFERENCES tasks(task_id),
+    parent_id TEXT NOT NULL REFERENCES nodes(node_id),
+    child_id TEXT NOT NULL REFERENCES nodes(node_id),
+    UNIQUE(task_id, parent_id, child_id)
+);
+CREATE INDEX IF NOT EXISTS node_edges_reverse ON node_edges(task_id, child_id);
+
 CREATE TABLE IF NOT EXISTS exploration_settings (
     task_id TEXT PRIMARY KEY REFERENCES tasks, enabled INTEGER NOT NULL DEFAULT 0,
     max_active INTEGER NOT NULL, draft_limit INTEGER NOT NULL, drafts_used INTEGER NOT NULL DEFAULT 0
@@ -359,6 +367,30 @@ WHEN OLD.status='CLAIMED'
 BEGIN
     UPDATE verifier_workers SET active_jobs=MAX(0,active_jobs-1) WHERE worker_id=OLD.worker_id;
 END;
+CREATE TABLE IF NOT EXISTS public_verification_jobs (
+    job_id TEXT PRIMARY KEY,
+    operation TEXT NOT NULL,
+    member_id TEXT NOT NULL,
+    authenticated_member TEXT,
+    instance_session TEXT,
+    agent_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    node_version INTEGER NOT NULL,
+    lease_epoch INTEGER NOT NULL,
+    submission_id TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    request_json TEXT,
+    explicit_submission INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','RUNNING','DONE','FAILED')),
+    runner TEXT,
+    runner_expires_at REAL,
+    result_json TEXT,
+    exception_type TEXT,
+    UNIQUE(operation, member_id, agent_id, node_id, lease_epoch, submission_id)
+);
+CREATE INDEX IF NOT EXISTS public_verification_jobs_pending
+    ON public_verification_jobs(status, runner_expires_at);
+
 CREATE TABLE IF NOT EXISTS verification_jobs (
     job_id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('L1','L2','AXIOMS')), backend TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'QUEUED' CHECK(status IN ('QUEUED','CLAIMED','DONE','FAILED','EXPIRED')),
@@ -426,9 +458,13 @@ def sqlite_count(value):
 
 
 def reconcile_submission_attempts(conn, now=None):
-    """Reconcile interrupted or completed attempts with their durable remote jobs."""
+    """Reconcile legacy attempts that have no public job to resume them."""
     now = time.time() if now is None else now
-    terminal = conn.execute("""SELECT sa.operation,sa.member_id,sa.agent_id,sa.node_id,sa.lease_epoch,
+    public_pending = """SELECT 1 FROM public_verification_jobs AS p
+        WHERE (p.operation,p.member_id,p.agent_id,p.node_id,p.lease_epoch,p.submission_id,p.request_digest)
+            = (sa.operation,sa.member_id,sa.agent_id,sa.node_id,sa.lease_epoch,sa.submission_id,sa.request_digest)
+        AND p.status IN ('QUEUED','RUNNING')"""
+    terminal = conn.execute(f"""SELECT sa.operation,sa.member_id,sa.agent_id,sa.node_id,sa.lease_epoch,
             sa.submission_id,j.status,j.result_json FROM submission_attempts AS sa
         JOIN verification_jobs AS j
           ON j.submission_operation=sa.operation AND j.submission_member_id=sa.member_id
@@ -436,6 +472,7 @@ def reconcile_submission_attempts(conn, now=None):
          AND j.submission_lease_epoch=sa.lease_epoch AND j.submission_id=sa.submission_id
          AND j.submission_request_digest=sa.request_digest
         WHERE sa.state IN ('QUEUED','RUNNING')
+          AND NOT EXISTS ({public_pending})
           AND j.status IN ('DONE','FAILED','EXPIRED')
           AND j.rowid=(SELECT MAX(j2.rowid) FROM verification_jobs AS j2
                        WHERE j2.submission_operation=sa.operation AND j2.submission_member_id=sa.member_id
@@ -461,16 +498,16 @@ def reconcile_submission_attempts(conn, now=None):
                      (str(detail)[:512], now,
                       row["operation"], row["member_id"], row["agent_id"], row["node_id"],
                       row["lease_epoch"], row["submission_id"]))
-    interrupted = conn.execute("""UPDATE submission_attempts SET state='FAILED',
+    interrupted = conn.execute(f"""UPDATE submission_attempts AS sa SET state='FAILED',
         error='Host restarted before remote verification completed',updated_at=?
-        WHERE state IN ('QUEUED','RUNNING') AND NOT EXISTS (
-            SELECT 1 FROM verification_jobs AS j WHERE j.submission_operation=submission_attempts.operation
-              AND j.submission_member_id=submission_attempts.member_id
-              AND j.submission_agent_id=submission_attempts.agent_id
-              AND j.node_id=submission_attempts.node_id
-              AND j.submission_lease_epoch=submission_attempts.lease_epoch
-              AND j.submission_id=submission_attempts.submission_id
-              AND j.submission_request_digest=submission_attempts.request_digest
+        WHERE state IN ('QUEUED','RUNNING') AND NOT EXISTS ({public_pending}) AND NOT EXISTS (
+            SELECT 1 FROM verification_jobs AS j WHERE j.submission_operation=sa.operation
+              AND j.submission_member_id=sa.member_id
+              AND j.submission_agent_id=sa.agent_id
+              AND j.node_id=sa.node_id
+              AND j.submission_lease_epoch=sa.lease_epoch
+              AND j.submission_id=sa.submission_id
+              AND j.submission_request_digest=sa.request_digest
               AND j.status IN ('QUEUED','CLAIMED'))""", (now,)).rowcount
     return len(terminal) + interrupted
 
@@ -590,6 +627,7 @@ class ProofMeshDB:
             raise ValueError("lease_ttl must be at least one second")
         self.initial_activity_ttl = configured_timeout(initial_activity_ttl, "initial_activity_ttl", 600)
         self.lock = threading.RLock()
+        self.closed = False
         self.verification_changed = threading.Condition(self.lock)
         self.read_only = bool(read_only)
         if self.read_only:
@@ -613,6 +651,8 @@ class ProofMeshDB:
         self.conn.executescript(SCHEMA + broadcasts.SCHEMA)
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
+            if "shared_child_ids" not in {row[1] for row in conn.execute("PRAGMA table_info(replan_proposals)")}:
+                conn.execute("ALTER TABLE replan_proposals ADD COLUMN shared_child_ids TEXT NOT NULL DEFAULT '[]'")
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
                 required_fields = {"agent_id", "partial_code", "note"}
                 drafts = conn.execute("SELECT rowid, draft_checkpoint FROM nodes WHERE draft_checkpoint IS NOT NULL ORDER BY rowid")
@@ -995,4 +1035,5 @@ class ProofMeshDB:
 
     def close(self):
         with self.lock:
+            self.closed = True
             self.conn.close()

@@ -167,6 +167,7 @@ def proof_order(nodes):
     if len(prerequisites) != len(nodes):
         raise ValueError("duplicate node identifier")
     for node in nodes:
+        prerequisites[node["node_id"]].extend(node.get("shared_child_ids", ()))
         parent = node["parent_node_id"]
         if parent is not None:
             if parent not in prerequisites:
@@ -190,6 +191,8 @@ def assemblable_nodes(nodes):
     children = defaultdict(list)
     for node in active.values():
         children[node["parent_node_id"]].append(node["node_id"])
+    for node in active.values():
+        children[node["node_id"]].extend(node.get("shared_child_ids", ()))
     try:
         order = proof_order(list(active.values()))
     except ValueError:
@@ -227,6 +230,8 @@ def merge_task(task, nodes, *, allowed_imports=None):
         order = proof_order(nodes)
     except ValueError as exc:
         return MergeResult(False, "", [str(exc)])
+    for node in nodes:
+        children[node["node_id"]].extend(by_id[key] for key in node.get("shared_child_ids", ()))
     for key in order:
         node = by_id[key]
         if children[key] and node["status"] == "DECOMPOSED" and node["glue_proof"]:

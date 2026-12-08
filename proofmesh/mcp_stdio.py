@@ -102,6 +102,7 @@ class LeaseTracker:
         self.claims = {}
         self.verified = {}
         self.receipts = set()
+        self.pending = {}
 
     @staticmethod
     def key(args):
@@ -121,16 +122,31 @@ class LeaseTracker:
     def observe(self, name, args, response):
         if not isinstance(args, dict) or not request_succeeded(response):
             return
+        if name in ("verify_draft", "submit_proof", "get_verification_job"):
+            try:
+                data = json.loads(response["result"]["content"][0]["text"])
+            except (IndexError, KeyError, TypeError, ValueError):
+                return
+            if not isinstance(data, dict):
+                return
+            if name == "get_verification_job":
+                if data.get("pending"):
+                    return
+                original = self.pending.pop(args.get("job_id"), None)
+                if original is None:
+                    return
+                name, args = original
+                data = data.get("result") or {}
+            elif data.get("pending"):
+                self.pending[data["job_id"]] = (name, args)
+                return
+            if not data.get("ok"):
+                return
         key = self.key(args)
         current = self.claims.get(key)
         if current and args.get("lease_epoch", current["lease_epoch"]) == current["lease_epoch"]:
             if name == "verify_draft":
-                try:
-                    data = json.loads(response["result"]["content"][0]["text"])
-                except (IndexError, KeyError, TypeError, ValueError):
-                    return
-                if isinstance(data, dict) and data.get("ok") is True:
-                    self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
+                self.verified.setdefault(key, set()).add(digest_args([args.get("proof_body"), args.get("helpers", "")]))
             if name in TERMINAL_TOOLS or (name == "save_checkpoint" and args.get("release") is True):
                 if name == "submit_proof" and args.get("submission_id") and args.get("lease_epoch"):
                     self.receipts.add(digest_args(args))
@@ -289,6 +305,7 @@ def main():
                                                    import_signature_index=os.getenv("PROOFMESH_IMPORT_SIGNATURE_INDEX"),
                                                    toolkit_catalog=args.toolkit_catalog,
                                                    toolkit_verifier_ready_observed=False)
+                        service.resume_verification_jobs()
                     if tool_call and not maintenance_blocked:
                         capped = ((args.max_calls is not None and calls >= args.max_calls)
                                   or (args.max_minutes is not None and time.monotonic() - started >= args.max_minutes * 60))
@@ -333,7 +350,10 @@ def main():
                 sys.stdout.buffer.flush()
     finally:
         can_release = args.auto_release and (maintenance is None or not maintenance.exists())
+        submitting = {leases.key(arguments) for name, arguments in leases.pending.values() if name == "submit_proof"}
         for active_claim in leases.claims.values() if can_release else ():
+            if leases.key(active_claim) in submitting:
+                continue
             message = {"jsonrpc": "2.0", "id": "auto-release", "method": "tools/call", "params": {
                 "name": "save_checkpoint", "arguments": {
                     **active_claim, "release": True,
@@ -348,6 +368,8 @@ def main():
             except (OSError, ValueError, URLError, sqlite3.Error, IncompleteRead) as exc:
                 print(f"Auto-release failed: {exc}", file=sys.stderr)
         lifecycle.close()
+        if service:
+            service.stop_verification_jobs()
         if db:
             db.close()
 

@@ -3,6 +3,7 @@
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 from contextlib import closing
 
 import pytest
@@ -114,10 +115,11 @@ def test_concurrent_retries_commit_once(tmp_path, name, monkeypatch):
             barrier.wait(timeout=10)
             return verify(*args, **kwargs)
 
-        monkeypatch.setattr(service.verifier, "verify", verify_together)
+        verifier = Mock(side_effect=verify if name == "submit_proof" else verify_together)
+        monkeypatch.setattr(service.verifier, "verify", verifier)
 
         def submit():
-            if name == "save_checkpoint":
+            if name in ("save_checkpoint", "submit_proof"):
                 barrier.wait(timeout=10)
             return getattr(service, name)("root", "peer", lease_epoch=epoch, submission_id="same",
                                           tokens_used=9, **REQUESTS[name])
@@ -126,6 +128,8 @@ def test_concurrent_retries_commit_once(tmp_path, name, monkeypatch):
             futures = [pool.submit(submit) for _ in range(2)]
             first, second = [future.result() for future in futures]
         assert first == second and first["submission_id"] == "same"
+        if name == "submit_proof":
+            assert verifier.call_count == 1
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
             assert conn.execute("SELECT reported_total_tokens FROM contribution_sessions").fetchone()[0] == 9

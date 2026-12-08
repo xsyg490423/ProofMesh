@@ -988,7 +988,7 @@ class ExplorationService:
             node = self._node(conn, target_node_id)
             if node["status"] == "VERIFIED":
                 raise ValueError("candidate target already verified")
-            _, _, pruned = replan_children(conn, node, keep_children, child_specs, self._imports(node["imports"], node["deps"]))
+            _, _, pruned, _ = replan_children(conn, node, keep_children, child_specs, self._imports(node["imports"], node["deps"]))
             if pruned:
                 raise ValueError("use the existing replan review workflow to replace existing branches")
             payload = json.dumps({

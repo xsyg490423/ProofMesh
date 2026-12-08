@@ -123,3 +123,30 @@ def mark_job_submission(conn, job_id, state, error=""):
             (SELECT submission_operation,submission_member_id,submission_agent_id,node_id,
                     submission_lease_epoch,submission_id,submission_request_digest
              FROM verification_jobs WHERE job_id=?)""", (state, error[:512], time.time(), job_id))
+
+
+def public_verification_result(response):
+    """Translate Host-owned execution attribution into the public job contract."""
+    code = None
+    if not response["ok"]:
+        code = {
+            "ENV_FAULT": "WORKER_ENV_FAULT",
+            "RESOURCE_LIMIT": "RESOURCE_LIMIT",
+            "TRANSPORT": "TRANSPORT_TIMEOUT",
+        }.get(response.get("execution_class"), "COMPILE_ERROR")
+    rss = response.get("peak_rss_mb")
+    return {
+        **response,
+        "error_code": code,
+        "retryable": bool(response.get("retryable", False)),
+        "peak_rss_mb": float(rss) if rss is not None else None,
+        "resource_limits": response.get("resource_limits") or {},
+    }
+
+
+def finish_public_verification(conn, job, response, exception_type=None):
+    conn.execute("""UPDATE public_verification_jobs SET status=?,result_json=?,exception_type=?,
+        request_json=NULL,runner=NULL,runner_expires_at=NULL
+        WHERE job_id=? AND runner=?""",
+        ("DONE" if response["ok"] else "FAILED", json.dumps(response), exception_type,
+         job["job_id"], job["runner"]))

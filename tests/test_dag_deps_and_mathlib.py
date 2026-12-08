@@ -271,3 +271,92 @@ def test_assembly_readiness_tracks_active_subtrees_and_conditional_proofs():
         assert queue()["sub_3"]["deps_assemblable"]
         claim = svc.claim_next_node("next", model_id="gpt-5.4")
         assert claim["node_id"] == "sub_3" and claim["dispatch_reason"]["deps_assemblable"]
+
+
+def exercise_shared_diamond(svc):
+    svc.create_task(MODULE, "True", task_id="diamond", root_node_id="root",
+                    child_specs=[child("left", statement="True"), child("right", statement="True")],
+                    glue_proof="by exact left")
+    for parent, new, shared in [
+        ("left", ["lemma", "left_leaf"], []),
+        ("right", ["right_leaf"], ["lemma"]),
+    ]:
+        svc.claim_node(parent, "prover", model_id="gpt-6-sol")
+        assert svc.submit_refinement(parent, "prover", [child(key, statement="True") for key in new],
+                                     "by exact lemma", shared_child_ids=shared)["ok"]
+    for name in ("lemma", "left_leaf", "right_leaf"):
+        prove(svc, name, "by trivial")
+    overview = svc.get_task_overview("diamond")
+    assert all(node["assemblable"] for node in overview["nodes"])
+    source = svc.get_merged_proof("diamond")["merged_source"]
+    assert source.count("namespace ProofMesh.Node_lemma\n") == 1
+    assert source.count("have lemma : (True) := ProofMesh.Node_lemma.goal") == 2
+    with svc.db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verifications WHERE node_id='lemma'").fetchone()[0] == 1
+    return source
+
+
+def test_diamond_shared_lemma_mock():
+    with closing(ProofMeshDB(":memory:")) as db:
+        exercise_shared_diamond(ProofMeshService(db, Verifier("mock")))
+
+
+def test_diamond_shared_lemma_lean(lean436, tmp_path):
+    with closing(ProofMeshDB(":memory:")) as db:
+        source = exercise_shared_diamond(ProofMeshService(db, Verifier("lean", project_dir=Path.cwd())))
+    lean_file = tmp_path / "Diamond.lean"
+    lean_file.write_text(source)
+    subprocess.run(["lake", "env", "lean", str(lean_file)], check=True, capture_output=True, text=True)
+
+
+def test_shared_edge_validation_and_replan():
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task(MODULE, "True", task_id="diamond", root_node_id="root",
+                        child_specs=[child("left", statement="True"), child("right", statement="True")],
+                        glue_proof="by exact left")
+        svc.create_task("Conjectures.Demo.OtherDag", "True", task_id="other", root_node_id="foreign")
+        svc.claim_node("left", "prover", model_id="gpt-6-sol")
+        new = [child("lemma", statement="True"), child("extra", statement="True")]
+        for references, error in [
+            (["right", "right"], "duplicate"),
+            (["foreign"], "same task"),
+            (["root"], "cycle"),
+            ([{"node_id": "right", "version": 2}], "stale shared child version"),
+        ]:
+            with pytest.raises(ValueError, match=error):
+                svc.submit_refinement("left", "prover", new, "by exact lemma", shared_child_ids=references)
+        svc.submit_refinement("left", "prover", new, "by exact lemma")
+        with pytest.raises(ValueError, match="cycle"):
+            svc.replan_node("right", glue_proof="by exact root", shared_child_ids=["root"])
+        with pytest.raises(ValueError, match="duplicate"):
+            svc.replan_node("root", keep_children=["left"], glue_proof="by exact left", shared_child_ids=["left"])
+        svc.replan_node("right", glue_proof="by exact lemma", shared_child_ids=["lemma"])
+        with pytest.raises(ValueError, match="referenced by active node_edges"):
+            svc.replan_node("left")
+        with db.transaction(write=False) as conn:
+            assert list(map(tuple, conn.execute("SELECT parent_id,child_id FROM node_edges"))) == [("right", "lemma")]
+
+
+def test_shared_version_change_during_glue_check_rolls_back(monkeypatch):
+    with closing(ProofMeshDB(":memory:")) as db:
+        svc = ProofMeshService(db, Verifier("mock"))
+        svc.create_task(MODULE, "True", task_id="diamond", root_node_id="root",
+                        child_specs=[child("left", statement="True"), child("right", statement="True")],
+                        glue_proof="by exact left")
+        svc.claim_node("left", "prover", model_id="gpt-6-sol")
+        verify = svc.verifier.verify
+
+        def revise_shared_child(*args, **kwargs):
+            svc.replan_node("right")
+            return verify(*args, **kwargs)
+
+        monkeypatch.setattr(svc.verifier, "verify", revise_shared_child)
+        with pytest.raises(ValueError, match="shared child changed"):
+            svc.submit_refinement("left", "prover", [child("new_leaf", statement="True")],
+                                  "by exact right", shared_child_ids=["right"])
+        with db.transaction(write=False) as conn:
+            assert not conn.execute("SELECT 1 FROM nodes WHERE node_id='new_leaf'").fetchone()
+            assert not conn.execute("SELECT 1 FROM node_edges").fetchone()
+            assert tuple(conn.execute("SELECT status,glue_proof FROM nodes WHERE node_id='left'").fetchone()) == (
+                "LEASED", None)

@@ -177,7 +177,7 @@ class Handler(BaseHTTPRequestHandler):
                 return True
         return False
 
-    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None):
+    def reply(self, status, value=None, *, html=False, mcp=False, retry=False, content_type=None, cookie=None, etag=None, location=None):
         if isinstance(value, bytes):
             data = value
         elif value is None:
@@ -196,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         if cookie:
             self.send_header("Set-Cookie", cookie)
+        if location:
+            self.send_header("Location", location)
         self.send_header("Content-Type", resolved_type)
         if compressed:
             self.send_header("Content-Encoding", "gzip")
@@ -406,7 +408,9 @@ class Handler(BaseHTTPRequestHandler):
             self.authenticated = True
         path = urlsplit(self.path).path
         session_routes = ("/api/me/agents/heartbeat", "/api/me/agents/disconnect")
-        if self.instance and (self.command != "POST" or path not in ("/mcp", *session_routes)):
+        verification_job_route = ((self.command == "POST" and path == "/api/verification-jobs")
+                                  or (self.command == "GET" and path.startswith("/api/verification-jobs/")))
+        if self.instance and not verification_job_route and (self.command != "POST" or path not in ("/mcp", *session_routes)):
             self.reply(403, {"error": "instance credential is limited to its Prover session"})
             return False
         if path in session_routes and not self.instance:
@@ -540,6 +544,15 @@ class Handler(BaseHTTPRequestHandler):
         public_live = path == "/api/cluster/live" and query.get("public", ["1"])[-1] != "0"
         if not self.allowed(public_live=public_live or path in ("/api/models/tiers", "/api/site-notices")):
             return
+        if job_route := re.fullmatch(r"/api/verification-jobs/(vj_[0-9a-f]{32})", path):
+            try:
+                with authenticated_as(self.role, self.member_id, self.roles,
+                                      instance_session=self.instance["session_hash"] if self.instance else None):
+                    return self.reply(200, service.get_verification_job(job_route[1]))
+            except PermissionError as exc:
+                return self.reply(403, {"error": str(exc)})
+            except KeyError:
+                return self.reply(404, {"error": "verification job not found"})
         if path in ("/api/notices", "/api/site-notices"):
             try:
                 site = path == "/api/site-notices"
@@ -852,7 +865,7 @@ class Handler(BaseHTTPRequestHandler):
         build_job = re.fullmatch(r"/api/verifiers/builds/([0-9a-f]{32})/(heartbeat|complete)", path)
         worker_route = (path in ("/api/verifiers/heartbeat", "/api/verifiers/jobs/claim", "/api/verifiers/admission")
                         or job_route or certificate_job or certificate_claim or build_claim or build_job)
-        if (path not in ("/mcp", "/api/tasks") and not
+        if (path not in ("/mcp", "/api/tasks", "/api/verification-jobs") and not
                 (github_account or github_admin or node_route or proposals or review or policy_route or notes_route or worker_route or redeem or agents_route or settings
                  or worker_cooldown or worker_legacy or notice_route or pilot_capture or reload_settings or goldbach_report or catalogue_create or catalogue_policy or create_invite or revoke or trust or adopt or publish_module or certificate_retry)):
             return self.reply(404, {"error": "not found"})
@@ -864,7 +877,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(403, {"error": "verifier role required"})
             if getattr(self.server.service.verifier, "mode", "local") != "remote":
                 return self.reply(400, {"error": "remote verifier mode required"})
-        elif not notice_route and not agents_route and not redeem and not notes_route and not proposals and path != "/mcp" and self.role not in ("planner", "admin"):
+        elif not notice_route and not agents_route and not redeem and not notes_route and not proposals and path not in ("/mcp", "/api/verification-jobs") and self.role not in ("planner", "admin"):
             return self.reply(403, {"error": "planner role required"})
         if self.headers.get_content_type() != "application/json":
             return self.reply(415, {"error": "expected application/json"})
@@ -895,7 +908,7 @@ class Handler(BaseHTTPRequestHandler):
                     "get_model_tiers", "get_metacognition_report",
                     "reflect_route", "run_red_team_audit",
                     "get_cluster_verifiers", "get_dispatch_queue", "list_exploration", "read_exploration_context",
-                    "renew_exploration"))
+                    "renew_exploration", "get_verification_job"))
         if certificate_claim or not auxiliary:
             self.business = self.server.drain.start_business()
             if not self.business and not certificate_claim:
@@ -910,6 +923,19 @@ class Handler(BaseHTTPRequestHandler):
                                     instance=self.instance, exploration_enabled=self.exploration_enabled() if listing else None)
                 return self.reply(202 if response is None else 200, response, mcp=True)
         try:
+            if path == "/api/verification-jobs":
+                if not isinstance(data, dict) or not data.keys() <= {
+                        "operation", "node_id", "agent_id", "proof_body", "helpers", "lease_epoch", "submission_id",
+                        "tokens_used", "input_tokens", "output_tokens"}:
+                    raise ValueError("invalid verification job arguments")
+                if self.instance:
+                    if data.get("agent_id", self.instance["agent_id"]) != self.instance["agent_id"]:
+                        raise PermissionError("agent_id does not match this Prover instance")
+                    data["agent_id"] = self.instance["agent_id"]
+                with authenticated_as(self.role, self.member_id, self.roles,
+                                      instance_session=self.instance["session_hash"] if self.instance else None):
+                    value = service.enqueue_verification_job(**data)
+                return self.reply(202, value, location="/api/verification-jobs/" + value["job_id"])
             if github_account:
                 if not isinstance(data, dict):
                     raise ValueError("expected JSON object")
@@ -1449,6 +1475,7 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         self.stop_reconciler = threading.Event()
         self.worker = threading.Thread(target=self._reconcile, daemon=True, name="lease-reconciler")
         self.worker.start()
+        service.resume_verification_jobs()
 
     def private_api_requires_credentials(self):
         return bool(self.credentials or self.require_token or self.has_dynamic_tokens() or self.has_any_invites())
@@ -1483,11 +1510,13 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
             if self.stop_reconciler.wait(interval):
                 return
             db.reclaim_expired_leases()
+            self.service.resume_verification_jobs()
 
     def server_close(self):
         if self.upgrade_control is not None:
             self.upgrade_control.close()
         if hasattr(self, "worker"):
+            self.service.stop_verification_jobs()
             if hasattr(self.service.verifier, "close"):
                 self.service.verifier.close()
             self.stop_reconciler.set()
