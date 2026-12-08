@@ -86,6 +86,27 @@ def compile_lease(cancelled, remaining_seconds=None):
         _worker_lease.reset(token)
 
 
+def resolve_audit_target(source, signature, *, backend, l2, allow_sorry, target_module, audit_target):
+    """Resolve the effective axiom-audit declaration identically for local and remote checks."""
+    if l2 and target_module:
+        audit_target = target_module
+    errors = []
+    if (backend == "lean" or l2) and not allow_sorry and audit_target is None:
+        declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
+        if declaration:
+            audit_target = declaration[1]
+            if audit_target == "goal":
+                visible = visible_source(source)
+                matches = re.findall(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible or "", re.M)
+                if len(matches) == 1:
+                    audit_target = f"{matches[0]}.goal"
+                elif len(matches) > 1:
+                    errors.append("ambiguous ProofMesh.Node namespace; pass explicit audit_target")
+        else:
+            errors.append("strict verification requires an audit target or a frozen theorem signature")
+    return audit_target, errors
+
+
 @dataclass
 class VerifyResult:
     ok: bool
@@ -1048,23 +1069,12 @@ class Verifier(VerificationChecks):
     def _check(self, source, signature, allow_sorry, target_module, allowed_imports, l2, audit_target=None):
         start = time.monotonic()
         backend = "docker" if l2 else self.backend
-        if l2 and target_module:
-            audit_target = target_module
+        audit_target, target_errors = resolve_audit_target(
+            source, signature, backend=backend, l2=l2, allow_sorry=allow_sorry,
+            target_module=target_module, audit_target=audit_target)
         source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
                                               l2, audit_target)
-        if (backend == "lean" or l2) and not allow_sorry and audit_target is None:
-            declaration = re.match(r"theorem ([A-Za-z][\w]*(?:\.[A-Za-z][\w]*)*)(?=\s)", signature or "")
-            if declaration:
-                audit_target = declaration[1]
-                if audit_target == "goal":
-                    visible = visible_source(source)
-                    matches = re.findall(r"^\s*namespace\s+(ProofMesh\.Node_[A-Za-z0-9_]+)\s*$", visible or "", re.M)
-                    if len(matches) == 1:
-                        audit_target = f"{matches[0]}.goal"
-                    elif len(matches) > 1:
-                        errors.append("ambiguous ProofMesh.Node namespace; pass explicit audit_target")
-            else:
-                errors.append("strict verification requires an audit target or a frozen theorem signature")
+        errors.extend(target_errors)
         static_rejection = bool(errors)
         compiled = False
         usage = None

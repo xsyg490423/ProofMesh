@@ -186,7 +186,8 @@ class VerifierWorker:
             if self._grant and now < self._renew_grant_at and (
                     self.admission != "auto" or now < self._check_policy_at):
                 return {"session": self._grant}, self._grant_tier
-            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe=""))
+            policy = self._request("admission?worker_id=" + quote(self.worker_id, safe="")
+                                   + "&image=" + quote(self.verifier.l1_image or "", safe=""))
             tier = ("advanced" if policy["advanced"] else "shared") if self.admission == "auto" else self.admission
             if self.verifier.l1_image not in policy["images"]:
                 if not self.auto_select_image or not policy["images"]:
@@ -239,8 +240,10 @@ class VerifierWorker:
     def _issue_grant(self, policy, tier, budget, probes):
         self._heartbeat()
         requested_at = time.monotonic()
+        challenge = policy.get("admission_challenge") or {}
         grant = self._post("admission", dict(worker_id=self.worker_id, tier=tier, image=self.verifier.l1_image,
-                         baseline_id=policy["baseline_id"], probes=probes))
+                         baseline_id=policy["baseline_id"], probes=probes,
+                         challenge_id=challenge.get("challenge_id")))
         lifetime = grant["expires_at"] - grant["server_time"]
         expiry = requested_at + lifetime
         remaining = expiry - time.monotonic()

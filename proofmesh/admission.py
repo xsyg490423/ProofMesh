@@ -177,22 +177,20 @@ class AdmissionPolicy:
                               (member_id, worker_id, self.baseline_id, now))
         return any(grant["image"] in self.images for grant in grants)
 
-    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now):
+    def challenge(self, conn, *, member_id, worker_id, baseline_id, image, now):
+        """Issue a short-lived, one-time re-admission challenge after a member circuit cooldown."""
+        circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+        if not circuit or not circuit["probe_pending"] or now < (circuit["cooldown_until"] or 0):
+            return None
+        nonce = secrets.token_urlsafe(32)
+        challenge_hash = digest(json.dumps([nonce, member_id, circuit["tripped_at"], baseline_id, image]).encode())
+        conn.execute("""UPDATE verifier_member_circuits SET challenge_id=?,challenge_hash=?,challenge_expires_at=?
+            WHERE member_id=?""", (nonce, challenge_hash, now + 300, member_id))
+        return dict(challenge_id=nonce, challenge_expires_at=now + 300)
+
+    def issue(self, conn, *, member_id, worker_id, tier, baseline_id, image, probes, now, challenge_id=None):
         if not member_id:
             raise PermissionError("admission requires a member-scoped verifier token")
-        if tier == "shared":
-            circuit = conn.execute("SELECT cooldown_until,probe_pending FROM verifier_consistency WHERE worker_id=?",
-                                   (worker_id,)).fetchone()
-            if circuit and circuit["cooldown_until"] is not None:
-                if now < circuit["cooldown_until"]:
-                    raise PermissionError("shared verifier circuit cooldown has not expired")
-                # issue() validates the fresh operator-defined admission probe below.
-                if circuit["probe_pending"] and (not isinstance(probes, dict) or not probes):
-                    raise PermissionError("a fresh admission probe is required after circuit cooldown")
-            # Admission itself is the fresh probe. Its caller supplied all required probes.
-            if circuit and circuit["probe_pending"] and isinstance(probes, dict) and probes:
-                conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
-                    cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE worker_id=?""", (worker_id,))
         if tier not in ("shared", "advanced") or (tier == "advanced" and worker_id not in self.advanced.get(member_id, ())):
             raise PermissionError("verifier tier is not authorized")
         if baseline_id != self.baseline_id or not isinstance(image, str) or image not in self.images:
@@ -205,6 +203,22 @@ class AdmissionPolicy:
         if (owner is None or owner["member_id"] != member_id or owner["backend"] != "lean"
                 or (parse_semver(owner["worker_version"]) or ()) < (2, 10, 0)):
             raise PermissionError("Lean worker must register before admission")
+        if tier == "shared":
+            circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+            if circuit and circuit["cooldown_until"] is not None:
+                if now < circuit["cooldown_until"]:
+                    raise PermissionError("shared verifier circuit cooldown has not expired")
+                if circuit["probe_pending"]:
+                    expected = digest(json.dumps([challenge_id, member_id, circuit["tripped_at"], baseline_id, image]).encode())
+                    if (not isinstance(challenge_id, str) or challenge_id != circuit["challenge_id"]
+                            or expected != circuit["challenge_hash"]
+                            or now >= (circuit["challenge_expires_at"] or 0)):
+                        raise PermissionError("a valid fresh Host admission challenge is required after circuit cooldown")
+                    conn.execute("""UPDATE verifier_member_circuits SET probe_pending=0,confirmed_divergences=0,
+                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]',env_faults='[]',
+                        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL WHERE member_id=?""", (member_id,))
+                    conn.execute("""UPDATE verifier_consistency SET probe_pending=0,confirmed_divergences=0,
+                        cooldown_until=NULL,tripped_at=NULL,reason=NULL,attempts='[]' WHERE member_id=?""", (member_id,))
         session = secrets.token_urlsafe(32)
         expires = now + self.ttl
         conn.execute("""DELETE FROM verifier_admissions WHERE expires_at<=? OR (

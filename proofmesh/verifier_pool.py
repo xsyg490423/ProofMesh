@@ -24,7 +24,7 @@ from .db import DEFERRED_VERIFICATION, VERIFICATION_RETRY_BUDGET, ProofMeshDB, f
 from .submissions import mark_job_submission
 from .verifier import (EXECUTION_CLASSES, FAILURE_ORIGINS, NO_VERIFIER_CAPACITY, RESULT_EXECUTION_FIELDS, RESULT_FAILURE_FIELDS,
                        RESULT_TIMING_FIELDS, VerificationChecks,
-                       VerifyResult, apply_execution_class, configured_timeout, prepare_source)
+                       VerifyResult, apply_execution_class, configured_timeout, prepare_source, resolve_audit_target)
 from .verifier_health import (COOLDOWN_FLOOR_SECONDS, HealthPolicy, assess_completions, assess_identity_churn,
                               capability_status, cooldown_deadline, dispatch_health, dispatch_probe_path, health_status,
                               instance_claim_denial,
@@ -339,6 +339,12 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                    AND (verification_jobs.backend!='lean' OR {worker_has_shared_inventory('kind')}
                         OR (verification_jobs.trust_tier='DRAFT'
                             AND verification_jobs.preferred_member_id=worker.member_id))
+                   AND (sample_of_job_id IS NULL OR (worker.worker_id<>sampled_worker_id
+                        AND (worker.member_id IS NULL OR worker.member_id<>sampled_member_id)))
+                   AND (sample_of_job_id IS NULL OR backend='mock' OR (
+                        json_extract(worker.capabilities,'$.toolchain')=json_extract(environment_pin,'$.toolchain')
+                        AND json_extract(worker.capabilities,'$.modules_image')=json_extract(environment_pin,'$.image')
+                        AND json_extract(worker.capabilities,'$.modules_baseline_id')=json_extract(environment_pin,'$.baseline_id')))
                    AND (verification_jobs.backend='mock' OR (required_replicas<=1 AND blocked_on='[]') OR
                       (verification_jobs.baseline_id=? AND verification_jobs.baseline_id=json_extract(worker.capabilities, CASE WHEN kind='L2'
                        THEN '$.l2_modules_baseline_id' ELSE '$.modules_baseline_id' END) AND
@@ -710,17 +716,65 @@ def _cache_put(conn, baseline_id, options, source_hash, result, max_entries):
             SELECT rowid FROM verification_result_cache ORDER BY last_access_at,rowid LIMIT ?)""", (excess,))
 
 
-def _circuit_check(conn, worker_id, member_id, now, cooldown):
-    row = conn.execute("SELECT cooldown_until,probe_pending FROM verifier_consistency WHERE worker_id=?",
-                       (worker_id,)).fetchone()
+def _worker_environment_pin(worker, job):
+    """Return the actual compiler environment identity, never worker-reported authority."""
+    if job["backend"] == "mock":
+        return json.dumps(dict(backend="mock"), sort_keys=True)
+    caps = json.loads(worker["capabilities"] or "{}")
+    field = "l2_" if job["kind"] == "L2" else ""
+    toolchain = caps.get("toolchain")
+    image = caps.get(field + "modules_image") or caps.get("modules_image")
+    baseline = caps.get(field + "modules_baseline_id") or caps.get("modules_baseline_id")
+    if not toolchain or not image or not baseline or baseline != job["baseline_id"]:
+        return None
+    builds = set(caps.get(field + "module_builds", caps.get("module_builds", [])))
+    needed = set(json.loads(job["required_modules"] or "[]")) | set(json.loads(job["overlay_modules"] or "[]"))
+    if not needed <= builds:
+        return None
+    return json.dumps(dict(toolchain=toolchain, image=image, baseline_id=baseline,
+                           module_builds=sorted(needed)), sort_keys=True)
+
+
+def _member_circuit(conn, member_id):
+    return conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
+
+
+def _circuit_check(conn, worker_id, member_id, now, cooldown=None):
+    row = _member_circuit(conn, member_id) if member_id else None
+    if row is None:
+        row = conn.execute("SELECT cooldown_until,probe_pending FROM verifier_consistency WHERE worker_id=?",
+                           (worker_id,)).fetchone()
     if row is None or row["cooldown_until"] is None:
         return None
     until = row["cooldown_until"]
     if now < until:
         return PermissionError(f"shared verifier circuit is open until {until:.3f}; admission probe required after cooldown")
     if row["probe_pending"]:
-        return PermissionError("shared verifier requires a fresh admission probe after circuit cooldown")
+        return PermissionError("shared verifier requires a fresh Host admission challenge after circuit cooldown")
     return None
+
+
+def _trip_member_circuit(conn, worker_id, member_id, now, divergences, env_faults, cooldown):
+    conn.execute("""INSERT INTO verifier_member_circuits(member_id,confirmed_divergences,tripped_at,cooldown_until,
+        probe_pending,reason) VALUES(?,?,?,?,1,'confirmed divergence or environment faults')
+        ON CONFLICT(member_id) DO UPDATE SET confirmed_divergences=excluded.confirmed_divergences,
+        tripped_at=COALESCE(verifier_member_circuits.tripped_at,excluded.tripped_at),
+        cooldown_until=excluded.cooldown_until,probe_pending=1,reason=excluded.reason,
+        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL""",
+        (member_id, divergences, now, now + cooldown))
+    conn.execute("""UPDATE verifier_consistency SET tripped_at=?,cooldown_until=?,probe_pending=1,reason=?
+        WHERE worker_id=?""", (now, now + cooldown, "member circuit", worker_id))
+    conn.execute("DELETE FROM verifier_admissions WHERE member_id=? AND tier='shared'", (member_id,))
+    # Expire rather than merely erase ownership; the normal reclaim pass terminates attempts,
+    # marks submissions QUEUED again, releases slots, and cleans expired certificate leases.
+    conn.execute("""UPDATE verification_jobs SET lease_expires_at=? WHERE status='CLAIMED'
+        AND (worker_member_id=? OR worker_id IN (SELECT worker_id FROM verifier_workers WHERE member_id=?))""",
+        (now, member_id, member_id))
+    conn.execute("""UPDATE certificate_jobs SET lease_expires_at=? WHERE status='CLAIMED'
+        AND worker_id IN (SELECT worker_id FROM verifier_workers WHERE member_id=?)""", (now, member_id))
+    record_event(conn, worker_id, now, "WORKER_CIRCUIT_OPEN", "member shared-verifier circuit tripped",
+                 member_id=member_id, divergences=divergences, env_faults=env_faults, until=now + cooldown)
+    return True
 
 
 def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, env_fault=False, settings=None,
@@ -737,20 +791,9 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
         faults.append(now)
     faults = faults[-1024:]
     attempts = attempts[-max(fault_window, 128):]
-    fault_set = set(faults)
     divergences = row["confirmed_divergences"] if row else 0
     if divergence:
         divergences += 1
-    # A member's independent environment faults also count, even if the worker rotates IDs.
-    member_attempts = []
-    for other in conn.execute("SELECT worker_id,attempts FROM verifier_consistency WHERE member_id=?", (member_id,)):
-        times = json.loads(other["attempts"])
-        member_attempts.extend(attempts if other["worker_id"] == worker_id else times)
-    member_attempts.sort()
-    member_attempts = member_attempts[-fault_window:]
-    tripped = (divergences >= divergence_limit
-               or sum(at in fault_set for at in attempts[-fault_window:]) >= fault_limit
-               or sum(at in fault_set for at in member_attempts) >= fault_limit)
     conn.execute("""INSERT INTO verifier_consistency(worker_id,member_id,total_sampled,confirmed_divergences,
         env_faults,attempts,tripped_at,cooldown_until,probe_pending,reason) VALUES(?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(worker_id) DO UPDATE SET member_id=excluded.member_id,
@@ -759,45 +802,55 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
         tripped_at=COALESCE(verifier_consistency.tripped_at,excluded.tripped_at),
         cooldown_until=excluded.cooldown_until,probe_pending=excluded.probe_pending,reason=excluded.reason""",
         (worker_id, member_id, int(divergence), divergences, json.dumps(faults), json.dumps(attempts),
-         now if tripped else None, now + cooldown if tripped else (row["cooldown_until"] if row else None),
-         int(bool(tripped) or (row["probe_pending"] if row else 0)),
-         ("confirmed divergence" if divergence else "environment faults") if tripped else (row["reason"] if row else None)))
-    if tripped:
-        conn.execute("DELETE FROM verifier_admissions WHERE worker_id=? AND tier='shared'", (worker_id,))
-        conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
-            worker_admission=NULL,claim_id=NULL,lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
-            attempt_class_history=json_insert(attempt_class_history,'$[#]',json_object('worker_id',?,
-            'execution_class','WORKER_CIRCUIT_OPEN','retryable',true,'counts_toward_job_outcome',false,'at',?))
-            WHERE worker_id=? AND status='CLAIMED'""", (worker_id, now, worker_id))
-        conn.execute("""UPDATE certificate_jobs SET status='QUEUED',worker_id=NULL,worker_admission=NULL,
-            lease_expires_at=NULL WHERE worker_id=? AND status='CLAIMED'""", (worker_id,))
-        event = record_event(conn, worker_id, now, "WORKER_CIRCUIT_OPEN",
-                             "shared verifier consistency circuit tripped", member_id=member_id,
-                             divergences=divergences, env_faults=len(faults), until=now + cooldown)
-        log_event(event)
-    return tripped
+         None, None, 0, None))
+    member_divergences = 0
+    member_attempts, member_faults = [], set()
+    for other in conn.execute("SELECT * FROM verifier_consistency WHERE member_id=?", (member_id,)):
+        member_divergences += other["confirmed_divergences"]
+        member_attempts.extend(json.loads(other["attempts"]))
+        member_faults.update(json.loads(other["env_faults"]))
+    member_attempts.sort()
+    window = member_attempts[-fault_window:]
+    circuit = _member_circuit(conn, member_id)
+    if circuit is None or circuit["cooldown_until"] is None:
+        total_divergences = member_divergences
+        total_faults = sum(at in member_faults for at in window)
+        conn.execute("""INSERT INTO verifier_member_circuits(member_id,confirmed_divergences,attempts,env_faults)
+            VALUES(?,?,?,?) ON CONFLICT(member_id) DO UPDATE SET confirmed_divergences=excluded.confirmed_divergences,
+            attempts=excluded.attempts,env_faults=excluded.env_faults""",
+            (member_id, total_divergences, json.dumps(window), json.dumps(sorted(member_faults))))
+        if total_divergences >= divergence_limit or total_faults >= fault_limit:
+            return _trip_member_circuit(conn, worker_id, member_id, now, total_divergences, total_faults, cooldown)
+    return False
 
 
-def _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now, settings, rng):
+def _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now, settings, rng, pin=None,
+                              force=False, timeout=180):
     if trusted or job["trust_tier"] != "DRAFT" or job["sample_of_job_id"] is not None or not job["source"]:
-        return
+        return False
     if not result.counts_toward_job_outcome or result.execution_class not in (None, "LEAN_DIAG"):
-        return
-    if job["backend"] != "mock" and not result.compiler_checked:
-        return
-    if rng.random() >= settings[0]:
-        return
+        return False
+    if not pin or (not force and rng.random() >= settings[0]):
+        return False
+    pending = conn.execute("""SELECT COUNT(*) FROM verification_jobs WHERE sample_of_job_id IS NOT NULL
+        AND status IN ('QUEUED','CLAIMED')""").fetchone()[0]
+    if pending >= _positive_int_setting("PROOFMESH_MAX_PENDING_SAMPLES", 64):
+        return False
     replay_id = "sample~" + uuid.uuid4().hex
+    expires = now + timeout + JOB_RECLAIM_GRACE
     conn.execute("""INSERT INTO verification_jobs(job_id,kind,job_class,backend,source,expected_signature,allow_sorry,
         target_module,allowed_imports,required_imports,required_profile,required_modules,overlay_modules,overlay_profile,
-        created_at,trust_tier,baseline_id,task_id,required_replicas,sample_of_job_id,sampled_worker_id,shared_verdict)
-        VALUES(?,'L1','SHORT',?,?,?,?,?,?,?,?,?,?,?,?,'AUTHORITATIVE',?,?,1,?,?,?)""",
-        (replay_id, job["backend"], job["source"], job["expected_signature"], job["allow_sorry"],
+        created_at,trust_tier,baseline_id,task_id,required_replicas,sample_of_job_id,sampled_worker_id,sampled_member_id,
+        shared_verdict,requires_mathlib,expires_at,environment_pin)
+        VALUES(?,'L1',?,?,?,?,?,?,?,?,?,?,?,?,?,'AUTHORITATIVE',?,?,1,?,?,?,?,?,?,?)""",
+        (replay_id, job["job_class"], job["backend"], job["source"], job["expected_signature"], job["allow_sorry"],
          job["target_module"], job["allowed_imports"], job["required_imports"], job["required_profile"],
          job["required_modules"], job["overlay_modules"], job["overlay_profile"], now, job["baseline_id"],
-         job["task_id"], job["job_id"], worker_id, json.dumps(verdict_key(result))))
+         job["task_id"], job["job_id"], worker_id, member_id, json.dumps(verdict_key(result)),
+         job["requires_mathlib"], expires, pin))
     conn.execute("""INSERT INTO verifier_consistency(worker_id,member_id,total_sampled) VALUES(?,?,1)
         ON CONFLICT(worker_id) DO UPDATE SET total_sampled=total_sampled+1""", (worker_id, member_id))
+    return True
 
 
 class RemoteVerifier(VerificationChecks):
@@ -833,10 +886,10 @@ class RemoteVerifier(VerificationChecks):
             raise ValueError("lease_cooldown_seconds must be finite and nonnegative")
         self.lease_cooldown_seconds = db.lease_cooldown_seconds = lease_cooldown_seconds
         self.health_policy = health_policy or HealthPolicy.from_environment()
-        self.result_cache_entries = _positive_int_setting("PROOFMESH_VERIFICATION_CACHE_ENTRIES", 4096)
+        self.result_cache_entries = _positive_int_setting("PROOFMESH_VERIFICATION_CACHE_ENTRIES", 4096, minimum=0)
         if result_cache_entries is not None:
-            if type(result_cache_entries) is not int or result_cache_entries < 1:
-                raise ValueError("result_cache_entries must be a positive integer")
+            if type(result_cache_entries) is not int or result_cache_entries < 0:
+                raise ValueError("result_cache_entries must be a nonnegative integer")
             self.result_cache_entries = result_cache_entries
         self.shared_sampling_settings = _sampling_settings(shared_sampling_rate)
         self._sampling_rng = random.Random(sampling_seed)
@@ -894,6 +947,12 @@ class RemoteVerifier(VerificationChecks):
                                             advanced_admitted=authorized and bool(row["admitted"]))
                     for row in rows
                     for authorized in [row["worker_id"] in policy.advanced.get(row["member_id"], ())]}
+
+    def admission_challenge(self, member_id, worker_id, *, baseline_id, image):
+        worker_identity(worker_id, "lean")
+        with self.db.transaction() as conn:
+            return self.policy().challenge(conn, member_id=member_id, worker_id=worker_id,
+                                           baseline_id=baseline_id, image=image, now=time.time())
 
     def admit(self, member_id, worker_id, **evidence):
         worker_identity(worker_id, "lean")
@@ -1081,6 +1140,10 @@ class RemoteVerifier(VerificationChecks):
         allowed_imports = sorted(allowed_imports or ())
         source, guard, errors = prepare_source(source, signature, allow_sorry, target_module, allowed_imports,
                                               l2, target_module if l2 else audit_target)
+        audit_target, target_errors = resolve_audit_target(
+            source, signature, backend=backend, l2=l2, allow_sorry=allow_sorry,
+            target_module=target_module, audit_target=target_module if l2 else audit_target)
+        errors.extend(target_errors)
         if errors:
             return VerifyResult(False, guard.ok, errors, " ".join(" ".join(errors).split())[:300], "",
                                 0, None, backend, False, "\n".join(errors)[:4096], execution_class="LEAN_DIAG")
@@ -1139,26 +1202,42 @@ class RemoteVerifier(VerificationChecks):
                 options = json.dumps(dict(allow_sorry=bool(allow_sorry), kind=kind, backend=backend,
                     template=template, target_module=target_module, allowed_imports=allowed_imports,
                     audit_target=audit_target, required_imports=imports, overlay_modules=refs, profile=profile,
+                    required_replicas=replicas, trust_tier=tier,
                     baseline_id=baseline_id, required_profile=required_profile,
                     required_modules=required_modules, frozen_versions=json.loads(frozen[0] or "{}") if frozen else {},
                     guard_version=sha256(Path(__file__).with_name("guard.py").read_bytes()),
                     policy_version=environment.version if environment else None), sort_keys=True, separators=(",", ":"))
                 cacheable_environment = backend == "mock" or bool(baseline_id or refs)
-                if not l2 and not template and cacheable_environment:
-                    cached = conn.execute("""SELECT result_json FROM verification_result_cache
-                        WHERE baseline_id=? AND canonical_lean_options=? AND source_sha256=?""",
-                        (baseline_id or "", options, source_hash)).fetchone()
-                    if cached:
-                        self._cache_hits += 1
-                        conn.execute("UPDATE verification_result_cache SET last_access_at=? WHERE baseline_id=?"
-                                     " AND canonical_lean_options=? AND source_sha256=?",
-                                     (time.time(), baseline_id or "", options, source_hash))
-                        result = VerifyResult(**json.loads(cached["result_json"]))
-                        result.cache_hit = True
-                        result.duration_ms = result.queue_wait_ms = result.container_startup_ms = result.lean_compile_ms = 0
-                        self._cond.notify_all()
-                        return result
-                    self._cache_misses += 1
+                if not l2 and not template and cacheable_environment and self.result_cache_entries:
+                    if backend == "mock":
+                        pins = {json.dumps(dict(backend="mock"), sort_keys=True)}
+                    else:
+                        candidates = matching_workers(conn, backend=self.backend, kind=kind, required=required,
+                                                      policy=environment, profile=profile, requester=requester, now=now,
+                                                      stale_seconds=self.worker_stale_seconds, mathlib=mathlib)
+                        pins = {pin for worker in candidates if worker["trusted"]
+                                if (pin := _worker_environment_pin(worker, dict(backend=self.backend,
+                                    baseline_id=baseline_id, kind=kind,
+                                    required_modules=json.dumps(required_modules), overlay_modules=json.dumps(refs))))}
+                    # A request that can still route to different images is not content-addressed.
+                    if len(pins) == 1:
+                        pin = next(iter(pins))
+                        pinned_options = json.dumps({**json.loads(options), "environment_pin": json.loads(pin)},
+                                                    sort_keys=True, separators=(",", ":"))
+                        cached = conn.execute("""SELECT result_json FROM verification_result_cache
+                            WHERE baseline_id=? AND canonical_lean_options=? AND source_sha256=?""",
+                            (baseline_id or "", pinned_options, source_hash)).fetchone()
+                        if cached:
+                            self._cache_hits += 1
+                            conn.execute("""UPDATE verification_result_cache SET last_access_at=?
+                                WHERE baseline_id=? AND canonical_lean_options=? AND source_sha256=?""",
+                                (time.time(), baseline_id or "", pinned_options, source_hash))
+                            result = VerifyResult(**json.loads(cached["result_json"]))
+                            result.cache_hit = True
+                            result.duration_ms = result.queue_wait_ms = result.container_startup_ms = result.lean_compile_ms = 0
+                            self._cond.notify_all()
+                            return result
+                        self._cache_misses += 1
                 prefix = member + "~" if member is not None else None
                 request_key = sha256(json.dumps([
                     source, signature, kind, self.backend, template, allow_sorry, target_module, allowed_imports,
@@ -1710,8 +1789,8 @@ class RemoteVerifier(VerificationChecks):
                 now = time.time()
                 circuit = _circuit_check(conn, worker_id, member_id, now, self.shared_sampling_settings[4])
                 if circuit is not None:
-                    row = conn.execute("SELECT cooldown_until FROM verifier_consistency WHERE worker_id=?",
-                                       (worker_id,)).fetchone()
+                    row = _member_circuit(conn, member_id) or conn.execute(
+                        "SELECT cooldown_until FROM verifier_consistency WHERE worker_id=?", (worker_id,)).fetchone()
                     return {"job": None, "cooldown_until": row["cooldown_until"], "cooldown_reason": "WORKER_CIRCUIT_OPEN"}
                 # An idempotent claim can renew only its original active lease.
                 if claim_id is not None and conn.execute("""SELECT 1 FROM verification_jobs WHERE worker_id=?
@@ -1816,6 +1895,8 @@ class RemoteVerifier(VerificationChecks):
                 return blocked
             with self.db.transaction() as conn:
                 now = time.time()
+                if not trusted and _circuit_check(conn, worker_id, member_id, now) is not None:
+                    raise PermissionError("shared verifier member circuit is open")
                 if session is not None:
                     self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                 _bind_worker_owner(conn, worker_id, member_id, now)
@@ -1846,6 +1927,8 @@ class RemoteVerifier(VerificationChecks):
                 self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
                 with self.db.transaction() as conn:
                     now = time.time()
+                    if not trusted and _circuit_check(conn, worker_id, member_id, now) is not None:
+                        raise PermissionError("shared verifier member circuit is open")
                     grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                              if session is not None else None)
                     denied = instance_claim_denial(conn, worker_id, instance_id)
@@ -1979,16 +2062,22 @@ class RemoteVerifier(VerificationChecks):
     def _active_job(self, conn, job_id, worker_id, lease_epoch, member_id, now, trusted, session, *, allow_done=False):
         if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
             raise ValueError("invalid lease epoch or worker_id")
-        job = conn.execute("""SELECT job_id,status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
+        job = conn.execute("""SELECT job_id,job_class,requires_mathlib,status,lease_expires_at,lease_epoch,worker_id,worker_member_id,kind,backend,
                               trust_tier,preferred_member_id,started_at,worker_admission,baseline_id,expires_at,created_at,first_claimed_at,
                               required_replicas,replicas,replica_members,completion_digest,blocked_on,attempts,
                       attempt_class_history,max_attempts,source,required_profile,required_modules,
                       cache_options,source_sha256,sample_of_job_id,sampled_worker_id,shared_verdict,
                       target_module,allowed_imports,required_imports,overlay_modules,overlay_profile,task_id,
-                      expected_signature,allow_sorry,audit_target
+                      expected_signature,allow_sorry,audit_target,environment_pin,sampled_member_id,replica_pins
                               FROM verification_jobs WHERE job_id=?""", (job_id,)).fetchone()
         if job is None:
             raise KeyError(job_id)
+        if job["sample_of_job_id"] is not None:
+            if not trusted or worker_id == job["sampled_worker_id"] or member_id == job["sampled_member_id"]:
+                raise PermissionError("sampled replay requires an independent trusted verifier")
+            worker = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
+            if worker is None or _worker_environment_pin(worker, job) != job["environment_pin"]:
+                raise PermissionError("sampled replay environment does not match the original pinned environment")
         if session is not None or job["worker_admission"] is not None:
             grant = self.policy().authorize(conn, session, member_id, worker_id, now)
             if (job["trust_tier"] != "DRAFT" or job["worker_admission"] != grant["token_hash"]
@@ -2086,23 +2175,46 @@ class RemoteVerifier(VerificationChecks):
                                 counts_toward_job_outcome=result.counts_toward_job_outcome, at=now))
             history = history[-64:]
             history_json = json.dumps(history, sort_keys=True)
+            worker_row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
+            environment_pin = _worker_environment_pin(worker_row, job) if worker_row else None
+            contradiction = (not trusted and job["trust_tier"] == "DRAFT"
+                             and not result.guard_ok and not result.compiler_checked
+                             and result.counts_toward_job_outcome)
+            if contradiction:
+                _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
+                                          self.shared_sampling_settings, self._sampling_rng,
+                                          pin=environment_pin, force=True, timeout=self.l1_timeout)
+                result = VerifyResult.failure(backend, "shared worker contradicted Host guard without compiler evidence")
+                result.execution_class = "ENV_FAULT"
+                result.retryable = True
+                result.counts_toward_job_outcome = False
+                result.suggested_action = "Retry on an independent trusted verifier."
+            elif not result.counts_toward_job_outcome:
+                _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
+                                          self.shared_sampling_settings, self._sampling_rng,
+                                          pin=environment_pin, timeout=self.l1_timeout)
+            _record_worker_result(conn, worker_id, now, result)
+            circuit_tripped = False
+            if not trusted:
+                circuit_tripped = _record_shared_fault(conn, worker_id, member_id, now,
+                                     env_fault=result.execution_class == "ENV_FAULT",
+                                     settings=self.shared_sampling_settings)
+            if not trusted and not contradiction:
+                _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
+                                          self.shared_sampling_settings, self._sampling_rng,
+                                          pin=environment_pin, timeout=self.l1_timeout)
+            if job["sample_of_job_id"] is not None and trusted and result.execution_class in (None, "LEAN_DIAG"):
+                circuit_tripped = _record_shared_fault(conn, job["sampled_worker_id"], conn.execute(
+                    "SELECT member_id FROM verifier_workers WHERE worker_id=?", (job["sampled_worker_id"],)
+                ).fetchone()[0] or "", now,
+                    divergence=bool(result.ok) != bool(json.loads(job["shared_verdict"])[0]),
+                    settings=self.shared_sampling_settings, record_attempt=False)
             operational_failure = not result.counts_toward_job_outcome
             conn.execute("""UPDATE verification_attempts SET finished_at=?,completion_digest=?,execution_class=?,
                 retryable=?,counts_toward_job_outcome=?,env_result_json=? WHERE job_id=? AND epoch=?""",
                          (now, digest, result.execution_class, int(result.retryable),
                           int(result.counts_toward_job_outcome), json.dumps(result.receipt(provenance=True)) if operational_failure else None,
                           job_id, lease_epoch))
-            _record_worker_result(conn, worker_id, now, result)
-            if not trusted:
-                _record_shared_fault(conn, worker_id, member_id, now,
-                                     env_fault=result.execution_class == "ENV_FAULT",
-                                     settings=self.shared_sampling_settings)
-            if job["sample_of_job_id"] is not None and trusted and result.execution_class in (None, "LEAN_DIAG"):
-                _record_shared_fault(conn, job["sampled_worker_id"], conn.execute(
-                    "SELECT member_id FROM verifier_workers WHERE worker_id=?", (job["sampled_worker_id"],)
-                ).fetchone()[0] or "", now,
-                    divergence=bool(result.ok) != bool(json.loads(job["shared_verdict"])[0]),
-                    settings=self.shared_sampling_settings, record_attempt=False)
             events = []
             if result.execution_class == "ENV_FAULT":
                 events.append(assess_completions(conn, worker_id, now, self.health_policy))
@@ -2115,6 +2227,9 @@ class RemoteVerifier(VerificationChecks):
                         worker_admission=NULL,claim_id=NULL,lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
                         execution_class=?,attempt_class_history=? WHERE job_id=?""",
                                  (result.execution_class, history_json, job_id))
+                    if contradiction:
+                        conn.execute("""UPDATE verification_jobs SET trust_tier='AUTHORITATIVE',
+                            preferred_member_id=NULL,affinity_until=NULL WHERE job_id=?""", (job_id,))
                     mark_job_submission(conn, job_id, "QUEUED")
                 else:
                     conn.execute("UPDATE verification_jobs SET attempt_class_history=? WHERE job_id=?", (history_json, job_id))
@@ -2124,23 +2239,19 @@ class RemoteVerifier(VerificationChecks):
                 response = {"ok": True}
             else:
                 response = self._complete_verdict(conn, job_id, job, result, member_id, artifact_sha256,
-                                                  backend, history_json, digest, now, trusted)
+                                                  backend, history_json, digest, now, trusted, environment_pin)
+        if circuit_tripped:
+            with self._cond:
+                self.db.reclaim_expired_verification_jobs(now, cooldown_seconds=self.lease_cooldown_seconds)
+                self._cond.notify_all()
         for event in events:
             log_event(event)
         return response
 
-    def _complete_verdict(self, conn, job_id, job, result, member_id, artifact_sha256, backend, history_json, digest, now, trusted):
-        if (trusted and job["kind"] == "L1" and job["cache_options"] and not result.retryable
-                and (job["backend"] == "mock" or job["baseline_id"] or json.loads(job["overlay_modules"] or "[]"))
-                and result.execution_class in (None, "LEAN_DIAG")
-                and (job["backend"] == "mock" or result.compiler_checked)):
-            _cache_put(conn, job["baseline_id"], job["cache_options"], job["source_sha256"], result,
-                       self.result_cache_entries)
-        _sample_shared_completion(conn, job, result, worker_id=conn.execute(
-            "SELECT worker_id FROM verification_attempts WHERE job_id=? AND epoch=?",
-            (job_id, job["lease_epoch"])).fetchone()[0], member_id=member_id, trusted=trusted,
-            now=now, settings=self.shared_sampling_settings, rng=self._sampling_rng)
+    def _complete_verdict(self, conn, job_id, job, result, member_id, artifact_sha256, backend, history_json, digest, now,
+                          trusted, environment_pin):
         required = job["required_replicas"]
+        replica_pins = json.loads(job["replica_pins"] or "[]")
         if required > 1:
             replicas = json.loads(job["replicas"] or "[]")
             members = json.loads(job["replica_members"] or "[]")
@@ -2152,12 +2263,14 @@ class RemoteVerifier(VerificationChecks):
             if artifact_sha256 is not None and (not isinstance(artifact_sha256, str) or not SHA256.fullmatch(artifact_sha256)):
                 raise ValueError("invalid replica artifact hash")
             replicas.append(dict(result.receipt(), artifact_sha256=artifact_sha256))
+            replica_pins.append(environment_pin)
             members.append(contributor)
             if len(replicas) < required:
                 conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
                     worker_admission=NULL,lease_expires_at=NULL,affinity_until=NULL,started_at=NULL,
-                    replicas=?,replica_members=?,execution_class=?,attempt_class_history=? WHERE job_id=?""",
-                    (json.dumps(replicas), json.dumps(members), result.execution_class, history_json, job_id))
+                    replicas=?,replica_members=?,replica_pins=?,execution_class=?,attempt_class_history=? WHERE job_id=?""",
+                    (json.dumps(replicas), json.dumps(members), json.dumps(replica_pins), result.execution_class,
+                     history_json, job_id))
                 mark_job_submission(conn, job_id, "QUEUED")
                 self._cond.notify_all()
                 return {"ok": True, "replica": len(replicas), "required": required}
@@ -2181,6 +2294,17 @@ class RemoteVerifier(VerificationChecks):
                 self._cond.notify_all()
                 return {"ok": True, "replica": len(replicas), "required": required}
             result = VerifyResult(**replicas[0])
+        pins = set(replica_pins if required > 1 else [environment_pin])
+        if (self.result_cache_entries and trusted and job["kind"] == "L1" and job["cache_options"] and not result.retryable
+                and (required == 1 or len(replica_pins) == required)
+                and len(pins) == 1 and None not in pins
+                and result.execution_class in (None, "LEAN_DIAG")
+                and (job["backend"] == "mock" or result.compiler_checked)):
+            pin = next(iter(pins))
+            pinned_options = json.dumps({**json.loads(job["cache_options"]), "environment_pin": json.loads(pin)},
+                                        sort_keys=True, separators=(",", ":"))
+            _cache_put(conn, job["baseline_id"], pinned_options, job["source_sha256"], result,
+                       self.result_cache_entries)
         conn.execute("""UPDATE verification_jobs SET status='DONE',source='',completed_at=?,result_json=?,completion_digest=?,
             execution_class=?,attempt_class_history=? WHERE job_id=?""",
                      (now, json.dumps(result.receipt()), digest, result.execution_class,

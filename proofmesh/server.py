@@ -652,10 +652,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(404, {"error": "remote verifier mode required"})
             try:
                 query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
-                if query.keys() - {"worker_id"} or len(query.get("worker_id", [])) > 1:
+                if query.keys() - {"worker_id", "image"} or any(len(query.get(key, [])) > 1 for key in ("worker_id", "image")):
                     return self.reply(400, {"error": "invalid verifier admission query"})
-                policy = service.verifier.policy().describe(self.member_id, query.get("worker_id", [None])[0])
-                return self.reply(200, {**policy, "member_id": self.member_id})
+                worker_id = query.get("worker_id", [None])[0]
+                image = query.get("image", [None])[0]
+                approved = service.verifier.policy()
+                policy = approved.describe(self.member_id, worker_id)
+                challenge = None
+                if worker_id and image in approved.images:
+                    with service.db.transaction(write=False) as conn:
+                        row = conn.execute("SELECT 1 FROM verifier_workers WHERE worker_id=? AND member_id=?",
+                                           (worker_id, self.member_id)).fetchone()
+                    if row:
+                        challenge = service.verifier.admission_challenge(
+                            self.member_id, worker_id, baseline_id=approved.baseline_id, image=image)
+                return self.reply(200, {**policy, "member_id": self.member_id, "admission_challenge": challenge})
             except PermissionError as exc:
                 return self.reply(403, {"error": str(exc)})
             except ValueError as exc:

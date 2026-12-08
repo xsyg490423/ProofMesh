@@ -354,6 +354,12 @@ CREATE TABLE IF NOT EXISTS verifier_consistency (
     env_faults TEXT NOT NULL DEFAULT '[]', attempts TEXT NOT NULL DEFAULT '[]', tripped_at REAL, cooldown_until REAL, probe_pending INTEGER NOT NULL DEFAULT 0,
     reason TEXT
 );
+CREATE TABLE IF NOT EXISTS verifier_member_circuits (
+    member_id TEXT PRIMARY KEY, confirmed_divergences INTEGER NOT NULL DEFAULT 0,
+    attempts TEXT NOT NULL DEFAULT '[]', env_faults TEXT NOT NULL DEFAULT '[]',
+    tripped_at REAL, cooldown_until REAL, probe_pending INTEGER NOT NULL DEFAULT 0, reason TEXT,
+    challenge_id TEXT, challenge_hash TEXT, challenge_expires_at REAL
+);
 CREATE TABLE IF NOT EXISTS verifier_modules (
     module_name TEXT NOT NULL, version_sha256 TEXT NOT NULL, source TEXT NOT NULL,
     toolchain TEXT NOT NULL, mathlib_rev TEXT, dependencies TEXT NOT NULL, static_imports TEXT NOT NULL,
@@ -766,6 +772,8 @@ class ProofMeshDB:
                                      ("sample_of_job_id", "TEXT"), ("sampled_worker_id", "TEXT"),
                                      ("shared_verdict", "TEXT"),
                                      ("cache_options", "TEXT"), ("source_sha256", "TEXT"),
+                                     ("environment_pin", "TEXT"), ("sampled_member_id", "TEXT"),
+                                     ("replica_pins", "TEXT NOT NULL DEFAULT '[]'"),
                                      ("job_class", "TEXT NOT NULL DEFAULT 'SHORT' CHECK(job_class IN ('SHORT','LONG'))")):
                 if name not in job_columns:
                     conn.execute(f"ALTER TABLE verification_jobs ADD COLUMN {name} {definition}")
