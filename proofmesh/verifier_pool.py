@@ -343,8 +343,21 @@ def eligible_jobs(worker_id, member_id, backend, kinds, classes, now, personal, 
                         AND (worker.member_id IS NULL OR worker.member_id<>sampled_member_id)))
                    AND (sample_of_job_id IS NULL OR backend='mock' OR (
                         json_extract(worker.capabilities,'$.toolchain')=json_extract(environment_pin,'$.toolchain')
+                        AND json_extract(worker.capabilities,'$.l1_image_id')=json_extract(environment_pin,'$.image_id')
                         AND json_extract(worker.capabilities,'$.modules_image')=json_extract(environment_pin,'$.image')
-                        AND json_extract(worker.capabilities,'$.modules_baseline_id')=json_extract(environment_pin,'$.baseline_id')))
+                        AND json_extract(worker.capabilities,'$.modules_baseline_id')=json_extract(environment_pin,'$.baseline_id')
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(required_modules) needed
+                            WHERE NOT EXISTS (SELECT 1 FROM json_each(json_extract(worker.capabilities,'$.module_builds')) built
+                                              WHERE built.value=needed.value))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(overlay_modules) needed
+                            WHERE NOT EXISTS (SELECT 1 FROM json_each(json_extract(worker.capabilities,'$.module_builds')) built
+                                              WHERE built.value=needed.value))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM json_each(required_imports) needed WHERE instr(needed.value,'@')>0
+                            AND NOT EXISTS (SELECT 1 FROM json_each(json_extract(worker.capabilities,'$.module_builds')) built
+                                            WHERE built.value=needed.value))))
                    AND (verification_jobs.backend='mock' OR (required_replicas<=1 AND blocked_on='[]') OR
                       (verification_jobs.baseline_id=? AND verification_jobs.baseline_id=json_extract(worker.capabilities, CASE WHEN kind='L2'
                        THEN '$.l2_modules_baseline_id' ELSE '$.modules_baseline_id' END) AND
@@ -724,14 +737,18 @@ def _worker_environment_pin(worker, job):
     field = "l2_" if job["kind"] == "L2" else ""
     toolchain = caps.get("toolchain")
     image = caps.get(field + "modules_image") or caps.get("modules_image")
+    image_id = caps.get("l2_image_id" if job["kind"] == "L2" else "l1_image_id")
     baseline = caps.get(field + "modules_baseline_id") or caps.get("modules_baseline_id")
-    if not toolchain or not image or not baseline or baseline != job["baseline_id"]:
+    if not toolchain or not image or not image_id or not baseline or baseline != job["baseline_id"]:
         return None
     builds = set(caps.get(field + "module_builds", caps.get("module_builds", [])))
-    needed = set(json.loads(job["required_modules"] or "[]")) | set(json.loads(job["overlay_modules"] or "[]"))
+    imports = json.loads(job["required_imports"] or "[]")
+    needed = {item for item in imports if "@" in item}
+    needed.update(json.loads(job["required_modules"] or "[]"))
+    needed.update(json.loads(job["overlay_modules"] or "[]"))
     if not needed <= builds:
         return None
-    return json.dumps(dict(toolchain=toolchain, image=image, baseline_id=baseline,
+    return json.dumps(dict(toolchain=toolchain, image=image, image_id=image_id, baseline_id=baseline,
                            module_builds=sorted(needed)), sort_keys=True)
 
 
@@ -754,16 +771,17 @@ def _circuit_check(conn, worker_id, member_id, now, cooldown=None):
     return None
 
 
-def _trip_member_circuit(conn, worker_id, member_id, now, divergences, env_faults, cooldown):
+def _trip_member_circuit(conn, worker_id, member_id, now, divergences, env_faults, cooldown, probe_gated):
+    probe_pending = int(probe_gated)
     conn.execute("""INSERT INTO verifier_member_circuits(member_id,confirmed_divergences,tripped_at,cooldown_until,
-        probe_pending,reason) VALUES(?,?,?,?,1,'confirmed divergence or environment faults')
+        probe_pending,reason) VALUES(?,?,?,?,?,'confirmed divergence or environment faults')
         ON CONFLICT(member_id) DO UPDATE SET confirmed_divergences=excluded.confirmed_divergences,
         tripped_at=COALESCE(verifier_member_circuits.tripped_at,excluded.tripped_at),
-        cooldown_until=excluded.cooldown_until,probe_pending=1,reason=excluded.reason,
-        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL""",
-        (member_id, divergences, now, now + cooldown))
-    conn.execute("""UPDATE verifier_consistency SET tripped_at=?,cooldown_until=?,probe_pending=1,reason=?
-        WHERE worker_id=?""", (now, now + cooldown, "member circuit", worker_id))
+        cooldown_until=excluded.cooldown_until,probe_pending=excluded.probe_pending,reason=excluded.reason,
+        challenge_id=NULL,challenge_hash=NULL,challenge_expires_at=NULL,challenge_probe=NULL""",
+        (member_id, divergences, now, now + cooldown, probe_pending))
+    conn.execute("""UPDATE verifier_consistency SET tripped_at=?,cooldown_until=?,probe_pending=?,reason=?
+        WHERE worker_id=?""", (now, now + cooldown, probe_pending, "member circuit", worker_id))
     conn.execute("DELETE FROM verifier_admissions WHERE member_id=? AND tier='shared'", (member_id,))
     # Expire rather than merely erase ownership; the normal reclaim pass terminates attempts,
     # marks submissions QUEUED again, releases slots, and cleans expired certificate leases.
@@ -778,7 +796,7 @@ def _trip_member_circuit(conn, worker_id, member_id, now, divergences, env_fault
 
 
 def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, env_fault=False, settings=None,
-                         record_attempt=True):
+                         record_attempt=True, probe_gated=True):
     if not worker_id or not member_id:
         return False
     rate, divergence_limit, fault_limit, fault_window, cooldown = settings or _sampling_settings()
@@ -812,6 +830,11 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
     member_attempts.sort()
     window = member_attempts[-fault_window:]
     circuit = _member_circuit(conn, member_id)
+    if (circuit and circuit["cooldown_until"] is not None and not circuit["probe_pending"]
+            and now >= circuit["cooldown_until"]):
+        conn.execute("""UPDATE verifier_member_circuits SET cooldown_until=NULL,tripped_at=NULL,
+            confirmed_divergences=0,attempts='[]',env_faults='[]' WHERE member_id=?""", (member_id,))
+        circuit = None
     if circuit is None or circuit["cooldown_until"] is None:
         total_divergences = member_divergences
         total_faults = sum(at in member_faults for at in window)
@@ -820,7 +843,8 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
             attempts=excluded.attempts,env_faults=excluded.env_faults""",
             (member_id, total_divergences, json.dumps(window), json.dumps(sorted(member_faults))))
         if total_divergences >= divergence_limit or total_faults >= fault_limit:
-            return _trip_member_circuit(conn, worker_id, member_id, now, total_divergences, total_faults, cooldown)
+            return _trip_member_circuit(conn, worker_id, member_id, now, total_divergences, total_faults, cooldown,
+                                        probe_gated)
     return False
 
 
@@ -1217,7 +1241,7 @@ class RemoteVerifier(VerificationChecks):
                                                       stale_seconds=self.worker_stale_seconds, mathlib=mathlib)
                         pins = {pin for worker in candidates if worker["trusted"]
                                 if (pin := _worker_environment_pin(worker, dict(backend=self.backend,
-                                    baseline_id=baseline_id, kind=kind,
+                                    baseline_id=baseline_id, kind=kind, required_imports=required,
                                     required_modules=json.dumps(required_modules), overlay_modules=json.dumps(refs))))}
                     # A request that can still route to different images is not content-addressed.
                     if len(pins) == 1:
@@ -1981,9 +2005,10 @@ class RemoteVerifier(VerificationChecks):
                                                 (job["job_id"],)).fetchone()
                         ready_at = previous["finished_at"] if previous and previous["finished_at"] else job["created_at"]
                         retry = previous is not None and (previous["expired"] or previous["counts_toward_job_outcome"] == 0)
-                        conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry)
-                            VALUES(?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
-                                                    now-ready_at, int(retry)))
+                        lease_pin = _worker_environment_pin(worker, job)
+                        conn.execute("""INSERT INTO verification_attempts(job_id,epoch,worker_id,member_id,wait_seconds,retry,environment_pin)
+                            VALUES(?,?,?,?,?,?,?)""", (job["job_id"], job["lease_epoch"], worker_id, member_id,
+                                                    now-ready_at, int(retry), lease_pin))
                         conn.execute("""UPDATE verifier_workers SET active_jobs=MIN(max_concurrency,active_jobs+1)
                                         WHERE worker_id=?""", (worker_id,))
                         mark_job_submission(conn, job["job_id"], "RUNNING")
@@ -2075,9 +2100,10 @@ class RemoteVerifier(VerificationChecks):
         if job["sample_of_job_id"] is not None:
             if not trusted or worker_id == job["sampled_worker_id"] or member_id == job["sampled_member_id"]:
                 raise PermissionError("sampled replay requires an independent trusted verifier")
-            worker = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
-            if worker is None or _worker_environment_pin(worker, job) != job["environment_pin"]:
-                raise PermissionError("sampled replay environment does not match the original pinned environment")
+            lease_pin = conn.execute("""SELECT environment_pin FROM verification_attempts
+                WHERE job_id=? AND epoch=?""", (job_id, lease_epoch)).fetchone()[0]
+            if not lease_pin or lease_pin != job["environment_pin"]:
+                raise PermissionError("sampled replay lacks its lease-bound immutable environment")
         if session is not None or job["worker_admission"] is not None:
             grant = self.policy().authorize(conn, session, member_id, worker_id, now)
             if (job["trust_tier"] != "DRAFT" or job["worker_admission"] != grant["token_hash"]
@@ -2175,8 +2201,8 @@ class RemoteVerifier(VerificationChecks):
                                 counts_toward_job_outcome=result.counts_toward_job_outcome, at=now))
             history = history[-64:]
             history_json = json.dumps(history, sort_keys=True)
-            worker_row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker_id,)).fetchone()
-            environment_pin = _worker_environment_pin(worker_row, job) if worker_row else None
+            environment_pin = conn.execute("""SELECT environment_pin FROM verification_attempts
+                WHERE job_id=? AND epoch=?""", (job_id, lease_epoch)).fetchone()[0]
             contradiction = (not trusted and job["trust_tier"] == "DRAFT"
                              and not result.guard_ok and not result.compiler_checked
                              and result.counts_toward_job_outcome)
@@ -2198,7 +2224,7 @@ class RemoteVerifier(VerificationChecks):
             if not trusted:
                 circuit_tripped = _record_shared_fault(conn, worker_id, member_id, now,
                                      env_fault=result.execution_class == "ENV_FAULT",
-                                     settings=self.shared_sampling_settings)
+                                     settings=self.shared_sampling_settings, probe_gated=bool(self.admission_policy))
             if not trusted and not contradiction:
                 _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
                                           self.shared_sampling_settings, self._sampling_rng,
@@ -2208,7 +2234,8 @@ class RemoteVerifier(VerificationChecks):
                     "SELECT member_id FROM verifier_workers WHERE worker_id=?", (job["sampled_worker_id"],)
                 ).fetchone()[0] or "", now,
                     divergence=bool(result.ok) != bool(json.loads(job["shared_verdict"])[0]),
-                    settings=self.shared_sampling_settings, record_attempt=False)
+                    settings=self.shared_sampling_settings, record_attempt=False,
+                    probe_gated=bool(self.admission_policy))
             operational_failure = not result.counts_toward_job_outcome
             conn.execute("""UPDATE verification_attempts SET finished_at=?,completion_digest=?,execution_class=?,
                 retryable=?,counts_toward_job_outcome=?,env_result_json=? WHERE job_id=? AND epoch=?""",

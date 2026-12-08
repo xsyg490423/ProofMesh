@@ -1,6 +1,7 @@
 """Content-addressed L1 cache and zero-trust shared-worker sampling contracts."""
 
 import json
+import hashlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -91,7 +92,8 @@ def lean_pool(db, tmp_path, *, replicas=1):
 def ready_lean(pool, worker, member):
     pool.record_heartbeat(worker, trusted=True, backend="lean", member_id=member, worker_version="2.12.0",
                           capabilities={**CAPABLE_INVENTORY, "kinds": ["L1", "AXIOMS"],
-                                        "modules_image": IMAGE, "modules_baseline_id": pool.policy().baseline_id,
+                                        "modules_image": IMAGE, "l1_image_id": IMAGE.partition("@")[2],
+                                        "modules_baseline_id": pool.policy().baseline_id,
                                         "module_builds": []})
 
 
@@ -224,7 +226,7 @@ def test_three_divergences_trip_and_revoke_session_and_lease(db):
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM verifier_admissions WHERE worker_id='shared'").fetchone()[0] == 0
         health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
-        assert health["confirmed_divergences"] == 3 and health["probe_pending"] == 1
+        assert health["confirmed_divergences"] == 3 and health["probe_pending"] == 0
         assert conn.execute("SELECT status,worker_id FROM verification_jobs WHERE job_id='held'").fetchone()[:] == ("QUEUED", None)
     blocked = pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)
     assert blocked["job"] is None and blocked["cooldown_reason"] == "WORKER_CIRCUIT_OPEN"
@@ -240,7 +242,7 @@ def test_five_independent_env_faults_in_twenty_attempts_trip_circuit(db):
                  trusted=False, member="alice")
     with db.transaction(write=False) as conn:
         health = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='shared'").fetchone()
-        assert len(json.loads(health["env_faults"])) == 5 and health["probe_pending"] == 1
+        assert len(json.loads(health["env_faults"])) == 5 and health["probe_pending"] == 0
     blocked = pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)
     assert blocked["cooldown_reason"] == "WORKER_CIRCUIT_OPEN"
 
@@ -285,7 +287,13 @@ def test_cooldown_requires_fresh_probe_before_readmission(db, tmp_path):
     assert challenge and challenge["challenge_id"]
     with pytest.raises(PermissionError, match="fresh Host admission challenge"):
         pool.admit("alice", "shared", challenge_id="stale", **evidence)
-    grant = pool.admit("alice", "shared", challenge_id=challenge["challenge_id"], **evidence)
+    with pytest.raises(PermissionError, match="challenge-bound compiler probe evidence"):
+        pool.admit("alice", "shared", challenge_id=challenge["challenge_id"], **evidence)
+    probe_evidence = dict(nonce=challenge["challenge_id"], source_sha256=challenge["probe"]["source_sha256"],
+                          image_id=evidence["image"].partition("@")[2], ok=True, compiler_checked=True,
+                          execution_class=None, diagnostic_sha256=hashlib.sha256(b"").hexdigest())
+    grant = pool.admit("alice", "shared", challenge_id=challenge["challenge_id"],
+                       **{**evidence, "probes": probe_evidence})
     assert grant["session"]
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT probe_pending,cooldown_until,challenge_id FROM verifier_member_circuits WHERE member_id='alice'").fetchone()[:] == (0, None, None)
@@ -439,6 +447,7 @@ def test_pinned_replay_rejects_changed_trusted_environment(db, tmp_path):
     ready_lean(pool, "trusted", None)
     pool.record_heartbeat("shared", trusted=False, backend="lean", member_id="alice", worker_version="2.12.0",
                           capabilities={**CAPABLE_INVENTORY, "kinds": ["L1"], "modules_image": IMAGE,
+                                        "l1_image_id": IMAGE.partition("@")[2],
                                         "modules_baseline_id": pool.policy().baseline_id, "module_builds": []})
     with db.transaction() as conn:
         conn.execute("""INSERT INTO verification_jobs(job_id,kind,backend,source,expected_signature,allow_sorry,
@@ -455,3 +464,69 @@ def test_pinned_replay_rejects_changed_trusted_environment(db, tmp_path):
                      (IMAGE,))
     ready_lean(pool, "trusted", None)
     assert pool.claim_job("trusted", trusted=True, backend="lean")["job"]["sample_of_job_id"] == "pinned"
+
+
+def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
+    pool = lean_pool(db, tmp_path)
+    ready_lean(pool, "trusted", None)
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
+        wait_for_jobs(db)
+        job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
+        with db.transaction() as conn:
+            conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.l1_image_id',?)
+                WHERE worker_id='trusted'""", ("sha256:" + "e" * 64,))
+        pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
+                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True)
+        assert pending.result(timeout=2).ok
+    with db.transaction(write=False) as conn:
+        options = conn.execute("SELECT canonical_lean_options FROM verification_result_cache").fetchone()[0]
+        lease_pin = conn.execute("SELECT environment_pin FROM verification_attempts WHERE job_id=?", (job["job_id"],)).fetchone()[0]
+    assert json.loads(options)["environment_pin"]["image_id"] == IMAGE.partition("@")[2]
+    assert json.loads(lease_pin)["image_id"] == IMAGE.partition("@")[2]
+
+
+def test_distinct_pinned_import_builds_do_not_share_cache(db, tmp_path):
+    from proofmesh.verifier_pool import _worker_environment_pin
+    pool = lean_pool(db, tmp_path)
+    ready_lean(pool, "one", None)
+    ready_lean(pool, "two", None)
+    refs = ["Ext.A@" + "1" * 64, "Ext.A@" + "2" * 64]
+    pins = []
+    for index, ref in enumerate(refs):
+        worker = ("one", "two")[index]
+        with db.transaction() as conn:
+            conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.module_builds',json(?))
+                WHERE worker_id=?""", (json.dumps([ref]), worker))
+            row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id=?", (worker,)).fetchone()
+        job = dict(backend="lean", kind="L1", baseline_id=pool.policy().baseline_id,
+                   required_imports=json.dumps([ref]), required_modules="[]", overlay_modules="[]")
+        pins.append(_worker_environment_pin(row, job))
+    assert pins[0] != pins[1]
+    assert json.loads(pins[0])["module_builds"] == [refs[0]]
+    assert json.loads(pins[1])["module_builds"] == [refs[1]]
+    with db.transaction() as conn:
+        conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.l1_image_id',NULL)
+            WHERE worker_id='one'""")
+        row = conn.execute("SELECT * FROM verifier_workers WHERE worker_id='one'").fetchone()
+    assert _worker_environment_pin(row, dict(backend="lean", kind="L1", baseline_id=pool.policy().baseline_id,
+        required_imports=json.dumps([refs[0]]), required_modules="[]", overlay_modules="[]")) is None
+
+
+def test_admission_disabled_circuit_auto_recovers_without_probe(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=0,
+                          health_policy=HealthPolicy(env_streak=99, env_min_samples=99))
+    ready(pool, "personal", trusted=False, member="alice")
+    for index in range(5):
+        insert_draft(db, job_id=f"personal-{index}")
+        complete(pool, db, f"personal-{index}", "personal",
+                 VerifyResult.failure("mock", "[Errno 28] No space left on device"), trusted=False, member="alice")
+    with db.transaction(write=False) as conn:
+        circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id='alice'").fetchone()
+    assert circuit["probe_pending"] == 0
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_member_circuits SET cooldown_until=? WHERE member_id='alice'", (time.time() - 1,))
+        conn.execute("DELETE FROM verifier_member_cooldowns")
+        conn.execute("UPDATE verifier_workers SET cooldown_until=NULL WHERE worker_id='personal'")
+    insert_draft(db, job_id="recovered")
+    assert pool.claim_job("personal", trusted=False, backend="mock", member_id="alice", only_own=True)["job"]["job_id"] == "recovered"

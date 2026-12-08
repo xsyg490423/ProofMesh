@@ -358,7 +358,7 @@ CREATE TABLE IF NOT EXISTS verifier_member_circuits (
     member_id TEXT PRIMARY KEY, confirmed_divergences INTEGER NOT NULL DEFAULT 0,
     attempts TEXT NOT NULL DEFAULT '[]', env_faults TEXT NOT NULL DEFAULT '[]',
     tripped_at REAL, cooldown_until REAL, probe_pending INTEGER NOT NULL DEFAULT 0, reason TEXT,
-    challenge_id TEXT, challenge_hash TEXT, challenge_expires_at REAL
+    challenge_id TEXT, challenge_hash TEXT, challenge_expires_at REAL, challenge_probe TEXT
 );
 CREATE TABLE IF NOT EXISTS verifier_modules (
     module_name TEXT NOT NULL, version_sha256 TEXT NOT NULL, source TEXT NOT NULL,
@@ -447,6 +447,7 @@ CREATE TABLE IF NOT EXISTS verification_attempts (
     epoch INTEGER NOT NULL, worker_id TEXT NOT NULL, member_id TEXT, wait_seconds REAL NOT NULL,
     retry INTEGER NOT NULL, expired INTEGER NOT NULL DEFAULT 0, finished_at REAL, completion_digest TEXT,
     execution_class TEXT, retryable INTEGER, counts_toward_job_outcome INTEGER, env_result_json TEXT,
+    environment_pin TEXT,
     PRIMARY KEY(job_id, epoch)
 );
 CREATE TABLE IF NOT EXISTS module_build_jobs (
@@ -715,6 +716,8 @@ class ProofMeshDB:
             conn.execute("CREATE INDEX IF NOT EXISTS verifier_workers_member ON verifier_workers(member_id)")
             if "attempts" not in {row[1] for row in conn.execute("PRAGMA table_info(verifier_consistency)")}:
                 conn.execute("ALTER TABLE verifier_consistency ADD COLUMN attempts TEXT NOT NULL DEFAULT '[]'")
+            if "challenge_probe" not in {row[1] for row in conn.execute("PRAGMA table_info(verifier_member_circuits)")}:
+                conn.execute("ALTER TABLE verifier_member_circuits ADD COLUMN challenge_probe TEXT")
             if "manual_cooldown_until" not in worker_columns:
                 conn.execute("""UPDATE verifier_workers SET manual_cooldown_until=cooldown_until
                     WHERE cooldown_reason='MANUAL'""")
@@ -781,7 +784,8 @@ class ProofMeshDB:
                 conn.execute("UPDATE verification_jobs SET job_class='LONG' WHERE kind='L2'")
             attempt_columns = {r[1] for r in conn.execute("PRAGMA table_info(verification_attempts)")}
             for name, definition in (("execution_class", "TEXT"), ("retryable", "INTEGER"),
-                                     ("counts_toward_job_outcome", "INTEGER"), ("env_result_json", "TEXT")):
+                                     ("counts_toward_job_outcome", "INTEGER"), ("env_result_json", "TEXT"),
+                                     ("environment_pin", "TEXT")):
                 if name not in attempt_columns:
                     conn.execute(f"ALTER TABLE verification_attempts ADD COLUMN {name} {definition}")
             if "source" in job_columns:

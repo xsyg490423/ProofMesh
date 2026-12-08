@@ -1,6 +1,7 @@
 """Run local Lean checks for a ProofMesh Host over outbound HTTP(S)."""
 
 import argparse
+import hashlib
 import json
 import logging
 import math
@@ -233,6 +234,16 @@ class VerifierWorker:
                 return self._issue_grant(policy, "shared", 0, probes)
 
     def _probe_admission(self, policy, tier):
+        challenge = policy.get("admission_challenge")
+        if challenge:
+            probe = challenge["probe"]
+            result = self.verifier.verify(probe["source"], f"theorem {probe['declaration']} : True",
+                                          allow_sorry=False, audit_target=probe["declaration"],
+                                          allowed_imports=set(probe["allowed_imports"]))
+            return dict(nonce=challenge["challenge_id"], source_sha256=probe["source_sha256"],
+                        image_id=local_image_id(self.verifier.l1_image), ok=result.ok,
+                        compiler_checked=result.compiler_checked, execution_class=result.execution_class,
+                        diagnostic_sha256=hashlib.sha256(result.diagnostic.encode()).hexdigest())
         if "probes" in policy:
             return probe_custom_environment(self.verifier, policy["baseline"], policy["probes"])
         return goldbach.probe(self.verifier, policy["baseline"], advanced=tier == "advanced")
