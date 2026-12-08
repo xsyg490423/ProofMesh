@@ -241,8 +241,8 @@ class VerifierWorker:
                                           allow_sorry=False, audit_target=probe["declaration"],
                                           allowed_imports=set(probe["allowed_imports"]))
             return dict(nonce=challenge["challenge_id"], source_sha256=probe["source_sha256"],
-                        image_id=local_image_id(self.verifier.l1_image), ok=result.ok,
-                        compiler_checked=result.compiler_checked, execution_class=result.execution_class,
+                        registry_image=self.verifier.l1_image, image_id=local_image_id(self.verifier.l1_image),
+                        ok=result.ok, compiler_checked=result.compiler_checked, execution_class=result.execution_class,
                         diagnostic_sha256=hashlib.sha256(result.diagnostic.encode()).hexdigest())
         if "probes" in policy:
             return probe_custom_environment(self.verifier, policy["baseline"], policy["probes"])
@@ -543,6 +543,24 @@ class VerifierWorker:
         with ExitStack() as stack:
             paths, image_id = self._job_overlays(job, stack)
             stack.enter_context(lean_overlays(paths, image_id))
+            fingerprint = job.get("environment_fingerprint")
+            confirmed = None
+            if job["backend"] == "mock":
+                confirmed = fingerprint if fingerprint == {"backend": "mock"} else None
+            elif fingerprint and image_id:
+                try:
+                    inventory = image_inventory(image_id)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    inventory = None
+                if inventory:
+                    actual = dict(toolchain=inventory.get("toolchain"),
+                                  image=self.verifier.l2_image if job["kind"] == "L2" else self.verifier.l1_image,
+                                  image_id=image_id, baseline_id=job["baseline_id"],
+                                  module_builds=sorted(fingerprint.get("module_builds", [])))
+                    if actual != fingerprint or not set(actual["module_builds"]) <= set(inventory.get("module_builds", [])):
+                        raise ValueError("verifier execution environment differs from the lease-bound fingerprint")
+                    confirmed = fingerprint
+            job["_environment_confirmed"] = confirmed
             return self._verify_job(job)
 
     def _verify_job(self, job):
@@ -796,8 +814,10 @@ class VerifierWorker:
 
     def _verification_result(self, job):
         memory = sample_memory() if self.verifier.backend == "lean" else None
+        confirmed = None
         try:
             result = self._execute(job)
+            confirmed = job.get("_environment_confirmed")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             backend = "docker" if job["kind"] == "L2" else self.verifier.backend
             result = VerifyResult.failure(backend, str(exc))
@@ -811,7 +831,8 @@ class VerifierWorker:
         if not job.get("supports_execution_classes"):
             for field in RESULT_EXECUTION_FIELDS:
                 payload.pop(field, None)
-        return {"result": payload}
+        return {"result": payload, "environment_fingerprint": confirmed,
+                "environment_verified": confirmed is not None}
 
     def _certificate_result(self, job):
         try:

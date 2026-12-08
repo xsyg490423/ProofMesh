@@ -222,12 +222,14 @@ class AdmissionPolicy:
                         probe = json.loads(circuit["challenge_probe"] or "{}")
                     except (TypeError, ValueError):
                         probe = {}
-                    evidence_keys = {"nonce", "source_sha256", "image_id", "ok", "compiler_checked",
+                    evidence_keys = {"nonce", "source_sha256", "registry_image", "image_id", "ok", "compiler_checked",
                                      "execution_class", "diagnostic_sha256"}
                     if (not isinstance(probes, dict) or set(probes) != evidence_keys
                             or probes["nonce"] != challenge_id
                             or probes["source_sha256"] != probe.get("source_sha256")
-                            or probes["image_id"] != image.partition("@")[2]
+                            or probes["registry_image"] != image
+                            or not isinstance(probes["image_id"], str)
+                            or not re.fullmatch(r"sha256:[a-f0-9]{64}", probes["image_id"])
                             or probes["ok"] is not True or probes["compiler_checked"] is not True
                             or probes["execution_class"] is not None
                             or probes["diagnostic_sha256"] != digest(b"")):

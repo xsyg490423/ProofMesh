@@ -756,7 +756,7 @@ def _member_circuit(conn, member_id):
     return conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id=?", (member_id,)).fetchone()
 
 
-def _circuit_check(conn, worker_id, member_id, now, cooldown=None):
+def _circuit_check(conn, worker_id, member_id, now, cooldown=None, *, admission_enabled=True):
     row = _member_circuit(conn, member_id) if member_id else None
     if row is None:
         row = conn.execute("SELECT cooldown_until,probe_pending FROM verifier_consistency WHERE worker_id=?",
@@ -766,7 +766,7 @@ def _circuit_check(conn, worker_id, member_id, now, cooldown=None):
     until = row["cooldown_until"]
     if now < until:
         return PermissionError(f"shared verifier circuit is open until {until:.3f}; admission probe required after cooldown")
-    if row["probe_pending"]:
+    if row["probe_pending"] and admission_enabled:
         return PermissionError("shared verifier requires a fresh Host admission challenge after circuit cooldown")
     return None
 
@@ -800,6 +800,14 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
     if not worker_id or not member_id:
         return False
     rate, divergence_limit, fault_limit, fault_window, cooldown = settings or _sampling_settings()
+    circuit = _member_circuit(conn, member_id)
+    if (circuit and circuit["cooldown_until"] is not None and now >= circuit["cooldown_until"]
+            and (not circuit["probe_pending"] or not probe_gated)):
+        conn.execute("""UPDATE verifier_member_circuits SET cooldown_until=NULL,tripped_at=NULL,probe_pending=0,
+            confirmed_divergences=0,attempts='[]',env_faults='[]' WHERE member_id=?""", (member_id,))
+        conn.execute("""UPDATE verifier_consistency SET tripped_at=NULL,cooldown_until=NULL,probe_pending=0,
+            confirmed_divergences=0,attempts='[]',env_faults='[]' WHERE member_id=?""", (member_id,))
+        circuit = None
     row = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id=?", (worker_id,)).fetchone()
     faults = json.loads(row["env_faults"]) if row else []
     attempts = json.loads(row["attempts"]) if row else []
@@ -830,11 +838,6 @@ def _record_shared_fault(conn, worker_id, member_id, now, *, divergence=False, e
     member_attempts.sort()
     window = member_attempts[-fault_window:]
     circuit = _member_circuit(conn, member_id)
-    if (circuit and circuit["cooldown_until"] is not None and not circuit["probe_pending"]
-            and now >= circuit["cooldown_until"]):
-        conn.execute("""UPDATE verifier_member_circuits SET cooldown_until=NULL,tripped_at=NULL,
-            confirmed_divergences=0,attempts='[]',env_faults='[]' WHERE member_id=?""", (member_id,))
-        circuit = None
     if circuit is None or circuit["cooldown_until"] is None:
         total_divergences = member_divergences
         total_faults = sum(at in member_faults for at in window)
@@ -1811,7 +1814,8 @@ class RemoteVerifier(VerificationChecks):
                 return response
             with self.db.transaction(write=False) as conn:
                 now = time.time()
-                circuit = _circuit_check(conn, worker_id, member_id, now, self.shared_sampling_settings[4])
+                circuit = _circuit_check(conn, worker_id, member_id, now, self.shared_sampling_settings[4],
+                                         admission_enabled=bool(self.admission_policy))
                 if circuit is not None:
                     row = _member_circuit(conn, member_id) or conn.execute(
                         "SELECT cooldown_until FROM verifier_consistency WHERE worker_id=?", (worker_id,)).fetchone()
@@ -1890,7 +1894,9 @@ class RemoteVerifier(VerificationChecks):
         conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?",
                      (now + self.job_lease_ttl, previous["job_id"]))
         mark_job_submission(conn, previous["job_id"], "RUNNING")
-        return self._claim_response(previous, now)
+        lease_pin = conn.execute("""SELECT environment_pin FROM verification_attempts
+            WHERE job_id=? AND epoch=?""", (previous["job_id"], previous["lease_epoch"])).fetchone()[0]
+        return self._claim_response(previous, now, lease_pin)
 
     def claim_job(self, worker_id, *, member_id=None, trusted: bool, backend, kinds=BASE_KINDS, wait_seconds=0,
                   only_own=False, session=None, claim_id=None, stop_waiting=None, stop_cooldown_waiting=None, classes=None,
@@ -1919,7 +1925,7 @@ class RemoteVerifier(VerificationChecks):
                 return blocked
             with self.db.transaction() as conn:
                 now = time.time()
-                if not trusted and _circuit_check(conn, worker_id, member_id, now) is not None:
+                if not trusted and _circuit_check(conn, worker_id, member_id, now, admission_enabled=bool(self.admission_policy)) is not None:
                     raise PermissionError("shared verifier member circuit is open")
                 if session is not None:
                     self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
@@ -1951,7 +1957,7 @@ class RemoteVerifier(VerificationChecks):
                 self.db.reclaim_expired_verification_jobs(cooldown_seconds=self.lease_cooldown_seconds)
                 with self.db.transaction() as conn:
                     now = time.time()
-                    if not trusted and _circuit_check(conn, worker_id, member_id, now) is not None:
+                    if not trusted and _circuit_check(conn, worker_id, member_id, now, admission_enabled=bool(self.admission_policy)) is not None:
                         raise PermissionError("shared verifier member circuit is open")
                     grant = (self.policy().authorize(conn, session, member_id, worker_id, now, claiming=True)
                              if session is not None else None)
@@ -2013,7 +2019,7 @@ class RemoteVerifier(VerificationChecks):
                                         WHERE worker_id=?""", (worker_id,))
                         mark_job_submission(conn, job["job_id"], "RUNNING")
                         self._cond.notify_all()
-                        return self._claim_response(job, now)
+                        return self._claim_response(job, now, lease_pin)
                     expiry = conn.execute("""SELECT MIN(lease_expires_at) FROM verification_jobs
                                              WHERE status='CLAIMED'""").fetchone()[0]
                     retry_at = conn.execute("""SELECT MIN(a.finished_at + ?) FROM verification_attempts a
@@ -2062,7 +2068,7 @@ class RemoteVerifier(VerificationChecks):
             raise ValueError("Lean L1 requires a heartbeat from a v2.10.0 or newer worker")
         return kinds, worker["only_own"], worker["trusted"]
 
-    def _claim_response(self, job, now):
+    def _claim_response(self, job, now, environment_pin=None):
         claimed = dict(job)
         for field in ("worker_admission", "completion_digest", "replicas", "replica_members", "task_id",
                       "execution_class", "attempt_class_history", "result_json",
@@ -2075,7 +2081,8 @@ class RemoteVerifier(VerificationChecks):
                        required_modules=json.loads(job["required_modules"]),
                        overlay_modules=json.loads(job["overlay_modules"]),
                        allow_sorry=bool(job["allow_sorry"]), lease_ttl=self.job_lease_ttl,
-                       lease_expires_at=now + self.job_lease_ttl)
+                       lease_expires_at=now + self.job_lease_ttl,
+                       environment_fingerprint=json.loads(environment_pin) if environment_pin else None)
         if claimed["required_modules"]:
             binding = self.policy().worker_bindings[job["worker_id"]]
             claimed["trusted_image"] = (binding.get("l2_image", binding["image"])
@@ -2144,7 +2151,8 @@ class RemoteVerifier(VerificationChecks):
             conn.execute("UPDATE verification_jobs SET lease_expires_at=? WHERE job_id=?", (expiry, job_id))
         return dict(ok=True, lease_expires_at=expiry)
 
-    def complete_job(self, job_id, worker_id, lease_epoch, result_payload, *, artifact_sha256=None, member_id=None, trusted: bool, session=None):
+    def complete_job(self, job_id, worker_id, lease_epoch, result_payload, *, artifact_sha256=None, member_id=None, trusted: bool,
+                     session=None, environment_fingerprint=None, environment_verified=None):
         with self._cond, self.db.transaction() as conn:
             if type(lease_epoch) is not int or lease_epoch < 0 or not isinstance(worker_id, str):
                 raise ValueError("invalid lease epoch or worker_id")
@@ -2203,13 +2211,18 @@ class RemoteVerifier(VerificationChecks):
             history_json = json.dumps(history, sort_keys=True)
             environment_pin = conn.execute("""SELECT environment_pin FROM verification_attempts
                 WHERE job_id=? AND epoch=?""", (job_id, lease_epoch)).fetchone()[0]
+            environment_confirmed = (environment_verified is True and environment_fingerprint is not None
+                                     and json.dumps(environment_fingerprint, sort_keys=True) == environment_pin)
+            if environment_verified is None and job["backend"] == "mock":
+                environment_confirmed = environment_pin is not None
+            sampling_pin = environment_pin if environment_confirmed else None
             contradiction = (not trusted and job["trust_tier"] == "DRAFT"
                              and not result.guard_ok and not result.compiler_checked
                              and result.counts_toward_job_outcome)
             if contradiction:
                 _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
                                           self.shared_sampling_settings, self._sampling_rng,
-                                          pin=environment_pin, force=True, timeout=self.l1_timeout)
+                                          pin=sampling_pin, force=True, timeout=self.l1_timeout)
                 result = VerifyResult.failure(backend, "shared worker contradicted Host guard without compiler evidence")
                 result.execution_class = "ENV_FAULT"
                 result.retryable = True
@@ -2218,7 +2231,7 @@ class RemoteVerifier(VerificationChecks):
             elif not result.counts_toward_job_outcome:
                 _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
                                           self.shared_sampling_settings, self._sampling_rng,
-                                          pin=environment_pin, timeout=self.l1_timeout)
+                                          pin=sampling_pin, timeout=self.l1_timeout)
             _record_worker_result(conn, worker_id, now, result)
             circuit_tripped = False
             if not trusted:
@@ -2228,8 +2241,8 @@ class RemoteVerifier(VerificationChecks):
             if not trusted and not contradiction:
                 _sample_shared_completion(conn, job, result, worker_id, member_id, trusted, now,
                                           self.shared_sampling_settings, self._sampling_rng,
-                                          pin=environment_pin, timeout=self.l1_timeout)
-            if job["sample_of_job_id"] is not None and trusted and result.execution_class in (None, "LEAN_DIAG"):
+                                          pin=sampling_pin, timeout=self.l1_timeout)
+            if job["sample_of_job_id"] is not None and trusted and environment_confirmed and result.execution_class in (None, "LEAN_DIAG"):
                 circuit_tripped = _record_shared_fault(conn, job["sampled_worker_id"], conn.execute(
                     "SELECT member_id FROM verifier_workers WHERE worker_id=?", (job["sampled_worker_id"],)
                 ).fetchone()[0] or "", now,
@@ -2266,7 +2279,7 @@ class RemoteVerifier(VerificationChecks):
                 response = {"ok": True}
             else:
                 response = self._complete_verdict(conn, job_id, job, result, member_id, artifact_sha256,
-                                                  backend, history_json, digest, now, trusted, environment_pin)
+                                                  backend, history_json, digest, now, trusted, environment_pin, environment_confirmed)
         if circuit_tripped:
             with self._cond:
                 self.db.reclaim_expired_verification_jobs(now, cooldown_seconds=self.lease_cooldown_seconds)
@@ -2276,7 +2289,7 @@ class RemoteVerifier(VerificationChecks):
         return response
 
     def _complete_verdict(self, conn, job_id, job, result, member_id, artifact_sha256, backend, history_json, digest, now,
-                          trusted, environment_pin):
+                          trusted, environment_pin, environment_confirmed):
         required = job["required_replicas"]
         replica_pins = json.loads(job["replica_pins"] or "[]")
         if required > 1:
@@ -2290,7 +2303,7 @@ class RemoteVerifier(VerificationChecks):
             if artifact_sha256 is not None and (not isinstance(artifact_sha256, str) or not SHA256.fullmatch(artifact_sha256)):
                 raise ValueError("invalid replica artifact hash")
             replicas.append(dict(result.receipt(), artifact_sha256=artifact_sha256))
-            replica_pins.append(environment_pin)
+            replica_pins.append(environment_pin if environment_confirmed else None)
             members.append(contributor)
             if len(replicas) < required:
                 conn.execute("""UPDATE verification_jobs SET status='QUEUED',worker_id=NULL,worker_member_id=NULL,
@@ -2321,7 +2334,7 @@ class RemoteVerifier(VerificationChecks):
                 self._cond.notify_all()
                 return {"ok": True, "replica": len(replicas), "required": required}
             result = VerifyResult(**replicas[0])
-        pins = set(replica_pins if required > 1 else [environment_pin])
+        pins = set(replica_pins if required > 1 else [environment_pin if environment_confirmed else None])
         if (self.result_cache_entries and trusted and job["kind"] == "L1" and job["cache_options"] and not result.retryable
                 and (required == 1 or len(replica_pins) == required)
                 and len(pins) == 1 and None not in pins

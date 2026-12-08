@@ -101,7 +101,13 @@ def complete(pool, db, job_id, worker, result=SUCCESS, *, trusted, member=None):
     job = pool.claim_job(worker, trusted=trusted, backend=pool.backend, member_id=member,
                          only_own=not trusted)["job"]
     assert job and job["job_id"] == job_id
-    pool.complete_job(job_id, worker, job["lease_epoch"], asdict(result), trusted=trusted, member_id=member)
+    extra = {}
+    if pool.backend == "lean":
+        with db.transaction(write=False) as conn:
+            pin = conn.execute("SELECT environment_pin FROM verification_attempts WHERE job_id=? AND epoch=?",
+                               (job_id, job["lease_epoch"])).fetchone()[0]
+        extra = dict(environment_fingerprint=json.loads(pin) if pin else None, environment_verified=pin is not None)
+    pool.complete_job(job_id, worker, job["lease_epoch"], asdict(result), trusted=trusted, member_id=member, **extra)
 
 
 def test_trusted_result_is_content_addressed_and_guard_rechecked(db):
@@ -290,8 +296,10 @@ def test_cooldown_requires_fresh_probe_before_readmission(db, tmp_path):
     with pytest.raises(PermissionError, match="challenge-bound compiler probe evidence"):
         pool.admit("alice", "shared", challenge_id=challenge["challenge_id"], **evidence)
     probe_evidence = dict(nonce=challenge["challenge_id"], source_sha256=challenge["probe"]["source_sha256"],
-                          image_id=evidence["image"].partition("@")[2], ok=True, compiler_checked=True,
+                          registry_image=evidence["image"], image_id="sha256:" + "9" * 64,
+                          ok=True, compiler_checked=True,
                           execution_class=None, diagnostic_sha256=hashlib.sha256(b"").hexdigest())
+    assert probe_evidence["registry_image"] != probe_evidence["image_id"]
     grant = pool.admit("alice", "shared", challenge_id=challenge["challenge_id"],
                        **{**evidence, "probes": probe_evidence})
     assert grant["session"]
@@ -309,14 +317,16 @@ def test_quorum_consensus_precedes_cache_write_and_hit(db, tmp_path):
         first = pool.claim_job("one", trusted=True, backend="lean", member_id="alice")["job"]
         pool.complete_job(first["job_id"], "one", first["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)),
-                          trusted=True, member_id="alice")
+                          trusted=True, member_id="alice", environment_verified=True,
+                          environment_fingerprint=first["environment_fingerprint"])
         with db.transaction(write=False) as conn:
             assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 0
             assert conn.execute("SELECT status FROM verification_jobs WHERE job_id=?", (first["job_id"],)).fetchone()[0] == "QUEUED"
         second = pool.claim_job("two", trusted=True, backend="lean", member_id="bob")["job"]
         pool.complete_job(second["job_id"], "two", second["lease_epoch"],
                           asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)),
-                          trusted=True, member_id="bob")
+                          trusted=True, member_id="bob", environment_verified=True,
+                          environment_fingerprint=second["environment_fingerprint"])
         assert pending.result(timeout=2).ok
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 1
@@ -332,7 +342,8 @@ def test_resolved_audit_target_is_part_of_cache_key(db, tmp_path):
         wait_for_jobs(db)
         job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
-                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True)
+                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
+                          environment_verified=True, environment_fingerprint=job["environment_fingerprint"])
         assert pending.result(timeout=2).ok
     assert pool.verify(source, "theorem first : True").cache_hit
     assert not pool.verify(source, "theorem second : True").cache_hit
@@ -349,7 +360,8 @@ def test_unpinned_environment_neither_caches_nor_blames_replay(db, tmp_path):
         wait_for_jobs(db)
         job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
-                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True)
+                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
+                          environment_verified=True, environment_fingerprint=job["environment_fingerprint"])
         assert pending.result(timeout=2).ok
     with db.transaction(write=False) as conn:
         assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 0
@@ -477,7 +489,8 @@ def test_cache_uses_lease_bound_image_id_not_latest_heartbeat(db, tmp_path):
             conn.execute("""UPDATE verifier_workers SET capabilities=json_set(capabilities,'$.l1_image_id',?)
                 WHERE worker_id='trusted'""", ("sha256:" + "e" * 64,))
         pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
-                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True)
+                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
+                          environment_verified=True, environment_fingerprint=job["environment_fingerprint"])
         assert pending.result(timeout=2).ok
     with db.transaction(write=False) as conn:
         options = conn.execute("SELECT canonical_lean_options FROM verification_result_cache").fetchone()[0]
@@ -530,3 +543,82 @@ def test_admission_disabled_circuit_auto_recovers_without_probe(db):
         conn.execute("UPDATE verifier_workers SET cooldown_until=NULL WHERE worker_id='personal'")
     insert_draft(db, job_id="recovered")
     assert pool.claim_job("personal", trusted=False, backend="mock", member_id="alice", only_own=True)["job"]["job_id"] == "recovered"
+
+
+def test_admission_disabled_bypasses_legacy_probe_gate(db):
+    pool = RemoteVerifier(db, "mock")
+    ready(pool, "personal", trusted=False, member="alice")
+    with db.transaction() as conn:
+        conn.execute("""INSERT INTO verifier_member_circuits(member_id,tripped_at,cooldown_until,probe_pending,reason)
+            VALUES('alice',?,?,1,'legacy')""", (time.time(), time.time() - 1))
+    insert_draft(db, job_id="legacy-gate")
+    assert pool.claim_job("personal", trusted=False, backend="mock", member_id="alice", only_own=True)["job"]["job_id"] == "legacy-gate"
+
+
+def test_first_completion_after_cooldown_does_not_retrip_from_old_counters(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=0,
+                          health_policy=HealthPolicy(env_streak=99, env_min_samples=99))
+    ready(pool, "personal", trusted=False, member="alice")
+    for index in range(5):
+        job_id = f"old-{index}"
+        insert_draft(db, job_id=job_id)
+        complete(pool, db, job_id, "personal", VerifyResult.failure("mock", "[Errno 28] No space left on device"),
+                 trusted=False, member="alice")
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM verification_jobs WHERE job_id=?", (job_id,))
+    with db.transaction() as conn:
+        conn.execute("UPDATE verifier_member_circuits SET cooldown_until=? WHERE member_id='alice'", (time.time() - 1,))
+        conn.execute("DELETE FROM verifier_member_cooldowns")
+        conn.execute("UPDATE verifier_workers SET cooldown_until=NULL WHERE worker_id='personal'")
+    insert_draft(db, job_id="healthy")
+    complete(pool, db, "healthy", "personal", SUCCESS, trusted=False, member="alice")
+    with db.transaction(write=False) as conn:
+        circuit = conn.execute("SELECT * FROM verifier_member_circuits WHERE member_id='alice'").fetchone()
+        worker = conn.execute("SELECT * FROM verifier_consistency WHERE worker_id='personal'").fetchone()
+    assert circuit["cooldown_until"] is None and circuit["tripped_at"] is None
+    assert worker["confirmed_divergences"] == 0 and json.loads(worker["env_faults"]) == []
+
+
+def test_claim_returns_fingerprint_and_unconfirmed_replay_is_not_blamed(db):
+    pool = RemoteVerifier(db, "mock", shared_sampling_rate=1)
+    ready(pool, "shared", trusted=False, member="alice")
+    ready(pool)
+    insert_draft(db, job_id="unconfirmed")
+    job = pool.claim_job("shared", trusted=False, backend="mock", member_id="alice", only_own=True)["job"]
+    assert job["environment_fingerprint"] == {"backend": "mock"}
+    pool.complete_job(job["job_id"], "shared", job["lease_epoch"], asdict(SUCCESS), trusted=False,
+                      member_id="alice", environment_verified=False, environment_fingerprint={"backend": "other"})
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_jobs WHERE sample_of_job_id IS NOT NULL").fetchone()[0] == 0
+
+
+def test_unconfirmed_lean_execution_skips_cache(db, tmp_path):
+    pool = lean_pool(db, tmp_path)
+    ready_lean(pool, "trusted", None)
+    with ThreadPoolExecutor(1) as clients:
+        pending = clients.submit(pool.verify, SOURCE, SIGNATURE)
+        wait_for_jobs(db)
+        job = pool.claim_job("trusted", trusted=True, backend="lean")["job"]
+        assert job["environment_fingerprint"]["image_id"] == IMAGE.partition("@")[2]
+        pool.complete_job(job["job_id"], "trusted", job["lease_epoch"],
+                          asdict(VerifyResult(True, True, [], "", "", 1, None, "lean", True)), trusted=True,
+                          environment_verified=False, environment_fingerprint=job["environment_fingerprint"])
+        assert pending.result(timeout=2).ok
+    with db.transaction(write=False) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM verification_result_cache").fetchone()[0] == 0
+
+
+def test_worker_rejects_execution_environment_drift(monkeypatch):
+    import proofmesh.worker as worker_module
+    from proofmesh.verifier import Verifier
+    worker = worker_module.VerifierWorker("http://127.0.0.1:1", token="token", worker_id="worker", backend="lean")
+    worker.verifier = Verifier("lean")
+    monkeypatch.setattr(worker, "_job_overlays", lambda job, stack: ([], "sha256:" + "1" * 64))
+    monkeypatch.setattr(worker_module, "image_inventory", lambda image_id: {
+        "toolchain": BASELINE["lean_toolchain"], "module_builds": []})
+    monkeypatch.setattr(worker, "_verify_job", lambda job: pytest.fail("drifted environment reached Lean"))
+    job = dict(kind="L1", backend="lean", baseline_id="baseline", environment_fingerprint={
+        "toolchain": BASELINE["lean_toolchain"], "image": IMAGE, "image_id": "sha256:" + "2" * 64,
+        "baseline_id": "baseline", "module_builds": []})
+    with pytest.raises(ValueError, match="lease-bound fingerprint"):
+        worker._execute(job)
