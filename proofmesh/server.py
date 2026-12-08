@@ -1516,7 +1516,6 @@ class ProofMeshHTTPServer(ThreadingHTTPServer):
         if self.upgrade_control is not None:
             self.upgrade_control.close()
         if hasattr(self, "worker"):
-            self.service.stop_verification_jobs()
             if hasattr(self.service.verifier, "close"):
                 self.service.verifier.close()
             self.stop_reconciler.set()

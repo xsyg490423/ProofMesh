@@ -52,10 +52,10 @@ from .verifier_pool import (JobAdmissionRejected, pool_snapshot, pool_status, ve
                             verification_task, verification_trusted_versions)
 from .verifier import NO_VERIFIER_CAPACITY, Verifier, apply_execution_class, capture_diagnostic_paths, configured_timeout
 
-# Queue and overview queries need proof presence without loading whole Lean terms.
 VERIFICATION_RUNNERS = 4
 VERIFICATION_RUNNER_TTL = 5
 
+# Queue and overview queries need proof presence without loading whole Lean terms.
 ASSEMBLY_BODY = """CASE status WHEN 'VERIFIED' THEN length(verified_body)>0
                     WHEN 'DECOMPOSED' THEN length(glue_proof)>0 ELSE 0 END AS has_assembly_body"""
 
@@ -3766,9 +3766,10 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         try:
             role = "prover" if job["authenticated_member"] else "planner"
             with authenticated_as(role, job["authenticated_member"], instance_session=job["instance_session"]):
-                self._verify(job["node_id"], job["agent_id"], payload["proof_body"], action=job["operation"],
-                             helpers=payload["helpers"], tokens=payload.get("tokens", (0, 0, 0)),
-                             submission=submission, public_job=job)
+                response = self._verify(job["node_id"], job["agent_id"], payload["proof_body"], action=job["operation"],
+                                        helpers=payload["helpers"], tokens=payload.get("tokens", (0, 0, 0)),
+                                        submission=submission, public_job=job)
+                self._finish_job_preflight(job, response)
         except Exception as exc:
             expected = isinstance(exc, (ValueError, PermissionError, KeyError, JobAdmissionRejected))
             message = str(exc) if expected else "verification worker failed"
@@ -3783,6 +3784,25 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
         finally:
             stop.set()
             heartbeat.join()
+
+    def _finish_job_preflight(self, job, response):
+        with self.db.transaction(write=False) as conn:
+            row = required(conn, "SELECT runner,preflight_version FROM public_verification_jobs WHERE job_id=?",
+                           job["job_id"])
+            if row["runner"] != job["runner"] or row["preflight_version"] is None:
+                return
+            node = self._node(conn, job["node_id"])
+        requester = job["authenticated_member"] or canonical_member(job["agent_id"])
+        try:
+            with verification_requester(requester, authenticated=job["authenticated_member"] is not None):
+                self.run_preflight(node["task_id"], skip_if_proved=True,
+                                   expected_version=row["preflight_version"], _public_job=job)
+        except StalePreflight:
+            # The leaf receipt is durable even if a replan superseded its merged source.
+            pass
+        with self.db.transaction() as conn:
+            if self._owns_verification_job(conn, job):
+                finish_public_verification(conn, job, response)
 
     @staticmethod
     def _owns_verification_job(conn, job):
@@ -3964,7 +3984,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if public_job and not self._owns_verification_job(conn, public_job):
                 raise ValueError("verification runner claim expired")
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
-                if public_job:
+                if public_job and public_job["preflight_version"] is None:
                     finish_public_verification(conn, public_job, prior)
                 return prior
             node = self._owned(conn, node_id, agent_id, submission.lease_epoch if submission else None)
@@ -4068,7 +4088,7 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if public_job and not self._owns_verification_job(conn, public_job):
                 raise ValueError("verification runner claim expired")
             if submission and (prior := self._replay_submission(conn, submission)) is not None:
-                if public_job:
+                if public_job and public_job["preflight_version"] is None:
                     finish_public_verification(conn, public_job, prior)
                 return prior
             current = self._owned(conn, node_id, agent_id, node["lease_epoch"])
@@ -4167,8 +4187,13 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
             if public_job:
                 if not result.verification_pending:
                     submission.mark(conn, "DONE" if result.ok else "FAILED", "; ".join(result.errors))
-                finish_public_verification(conn, public_job, response)
-        if final_source and self.verifier.l2_image:
+                if final_source and self.verifier.l2_image:
+                    conn.execute("""UPDATE public_verification_jobs SET preflight_version=
+                        (SELECT merge_version FROM tasks WHERE task_id=?) WHERE job_id=?""",
+                        (node["task_id"], public_job["job_id"]))
+                else:
+                    finish_public_verification(conn, public_job, response)
+        if final_source and self.verifier.l2_image and not public_job:
             with verification_requester(requester, authenticated=member is not None), \
                     verification_overlays(node["overlay_pins"]):
                 self.run_preflight(node["task_id"], skip_if_proved=True)
@@ -4201,15 +4226,19 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                 logger.warning("Certificate queue unavailable for %s: %s", task_id, exc)
         return merged.source if merged.ok else None
 
-    def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None):
+    def run_preflight(self, task_id, *, skip_if_proved=False, expected_version=None, _public_job=None):
         with self.db.transaction(write=False) as conn:
             task = required(conn, "SELECT * FROM tasks WHERE task_id=?", task_id)
             root = required(conn, "SELECT * FROM nodes WHERE parent_node_id IS NULL AND task_id=?", task_id)
+            if _public_job and not self._owns_verification_job(conn, _public_job):
+                raise StalePreflight("verification runner claim expired")
         if skip_if_proved and task["status"] == "GOLDBACH_PROVED":
             return
         if expected_version is not None and (task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]
                                              or task["merge_version"] != expected_version):
             raise StalePreflight("merged source changed before preflight")
+        if _public_job and task["status"] in ("PREFLIGHT_PASSED", "PREFLIGHT_FAILED"):
+            return
         if task["status"] == "GOLDBACH_PROVED" or not task["merged_source"]:
             raise ValueError("task has no merged source")
         sig = theorem_signature(task["module_name"], task["frozen_statement"])
@@ -4218,6 +4247,8 @@ class ProofMeshService(InviteService, exploration.ExplorationService):
                                              allowed_imports=set(json.loads(task["allowed_imports"])))
         with self.db.transaction() as conn:
             current = required(conn, "SELECT status,merged_source,merge_version FROM tasks WHERE task_id=?", task_id)
+            if _public_job and not self._owns_verification_job(conn, _public_job):
+                raise StalePreflight("verification runner claim expired")
             if skip_if_proved and current["status"] == "GOLDBACH_PROVED":
                 return
             if (current["status"] == "GOLDBACH_PROVED" or current["merged_source"] != task["merged_source"]

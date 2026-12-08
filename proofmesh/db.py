@@ -386,6 +386,7 @@ CREATE TABLE IF NOT EXISTS public_verification_jobs (
     runner_expires_at REAL,
     result_json TEXT,
     exception_type TEXT,
+    preflight_version INTEGER,
     UNIQUE(operation, member_id, agent_id, node_id, lease_epoch, submission_id)
 );
 CREATE INDEX IF NOT EXISTS public_verification_jobs_pending
@@ -651,6 +652,8 @@ class ProofMeshDB:
         self.conn.executescript(SCHEMA + broadcasts.SCHEMA)
         with self.transaction() as conn:
             migrate_replan_proposals(conn)
+            if "preflight_version" not in {row[1] for row in conn.execute("PRAGMA table_info(public_verification_jobs)")}:
+                conn.execute("ALTER TABLE public_verification_jobs ADD COLUMN preflight_version INTEGER")
             if "shared_child_ids" not in {row[1] for row in conn.execute("PRAGMA table_info(replan_proposals)")}:
                 conn.execute("ALTER TABLE replan_proposals ADD COLUMN shared_child_ids TEXT NOT NULL DEFAULT '[]'")
             if conn.execute("PRAGMA user_version").fetchone()[0] == 0:

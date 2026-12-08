@@ -211,3 +211,30 @@ def test_async_remote_worker_completion(tmp_path):
         pool.complete_job(worker_job["job_id"], "worker", worker_job["lease_epoch"], asdict(result), trusted=True)
         job = poll(lambda: service.get_verification_job(accepted["job_id"]))
         assert job["status"] == "DONE" and job["result"]["ok"]
+
+
+def test_recover_after_committing_leaf_before_preflight(tmp_path, monkeypatch):
+    path = tmp_path / "jobs.db"
+    with closing(ProofMeshDB(path)) as db:
+        service, args = seed(db, Verifier("mock", l2_image="fixture"))
+        committed = threading.Event()
+        monkeypatch.setattr(service, "_finish_job_preflight", lambda *args: committed.set())
+        accepted = service.submit_proof(**args, wait_seconds=0)
+        assert committed.wait(2)
+        assert service.get_verification_job(accepted["job_id"])["pending"]
+        with db.transaction() as conn:
+            conn.execute("UPDATE public_verification_jobs SET runner_expires_at=0 WHERE job_id=?",
+                         (accepted["job_id"],))
+    with closing(ProofMeshDB(path, recover_submissions=True)) as db:
+        verifier = Verifier("mock", l2_image="fixture")
+        service = ProofMeshService(db, verifier)
+        monkeypatch.setattr(verifier, "verify", lambda *a, **kw: pytest.fail("already committed L1 ran again"))
+        monkeypatch.setattr(verifier, "preflight", lambda *a, **kw: VerifyResult(
+            True, True, [], "", "", 0, None, "mock", False))
+        result = poll(lambda: service.get_verification_job(accepted["job_id"]))
+        assert result["status"] == "DONE"
+        assert service.get_merged_proof("async")["status"] == "PREFLIGHT_PASSED"
+        with db.transaction(write=False) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM submission_receipts").fetchone()[0] == 1
+            assert list(map(tuple, conn.execute("SELECT tier,COUNT(*) FROM verifications GROUP BY tier"))) == [
+                ("L1", 1), ("L2", 1)]
